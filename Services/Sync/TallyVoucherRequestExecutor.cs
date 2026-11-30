@@ -276,7 +276,12 @@ namespace Acczite20.Services.Sync
         /// </summary>
         private static async Task ReadVouchersAsync(System.IO.Stream stream, Action<XElement> onVoucher, CancellationToken ct)
         {
-            using var reader = XmlReader.Create(stream, ReaderSettings);
+            // Real Tally writes raw control characters that XML forbids; the filter drops them as the
+            // reply streams in. The engine sends UTF-8 and Tally answers in UTF-8 (a BOM still wins).
+            // The lease owns the stream, so it is left open.
+            using var filtered = new TallyXmlCharFilter(new System.IO.StreamReader(
+                stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 64 * 1024, leaveOpen: true));
+            using var reader = XmlReader.Create(filtered, ReaderSettings);
             var sawRoot = false;
             try
             {

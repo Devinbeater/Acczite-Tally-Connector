@@ -91,6 +91,12 @@ namespace Acczite20.Services
         private static readonly System.Threading.SemaphoreSlim _tallyGate = new(1, 1);
         private static DateTime _lastRequestCompletedAt = DateTime.MinValue;
 
+        // Whether the Tally at _editionUrl runs in Educational mode (see TallyDates). Checked at
+        // most every 10 minutes, before requests that carry a date range.
+        private static string? _editionUrl;
+        private static bool _editionEducational;
+        private static DateTime _editionCheckedAt = DateTime.MinValue;
+
         // Exponential backoff: delay = BaseDelayMs × 2^failures, capped at MaxDelayMs.
         // This slows the system geometrically as errors accumulate, before the circuit opens.
         //   0 failures → 1500ms
@@ -330,7 +336,9 @@ namespace Acczite20.Services
 </ENVELOPE>";
             var result = new List<TallyCompanyInfo>();
             var response = await SendEnvelopeAsync(envelope);
-            var doc = TallyValue.LoadXml(response);
+            var doc = TallyValue.LoadXml(response, out var parseError);
+            if (doc == null && !string.IsNullOrEmpty(response))
+                _syncMonitor?.AddLog($"Could not read Tally's company list: {parseError}", "ERROR", "TALLY");
             if (doc == null || TallyValue.LineError(doc) != null) return result;
 
             foreach (var comp in doc.Descendants().Where(e => e.Name.LocalName.Equals("COMPANY", StringComparison.OrdinalIgnoreCase)))
@@ -639,50 +647,25 @@ namespace Acczite20.Services
             catch { return 0; }
         }
 
-        public async Task<Dictionary<string, int>> GetMultiCollectionCountsAsync(IEnumerable<string> collections)
+        /// <summary>
+        /// True when the Tally at the configured address runs in Educational mode, which accepts
+        /// only the 1st, 2nd and 31st of a month as dates. Asked of Tally itself
+        /// ($$LicenseInfo:IsEducationalMode) and remembered for 10 minutes. When Tally does not
+        /// answer, the last known answer for that address is used (false if there is none).
+        /// </summary>
+        public async Task<bool> IsEducationalModeAsync()
         {
-            var results = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            var collList = collections.ToList();
-            if (collList.Count == 0) return results;
+            var url = TallyUrl;
+            if (_editionUrl == url && DateTime.UtcNow - _editionCheckedAt < TimeSpan.FromMinutes(10))
+                return _editionEducational;
 
-            // Mapping friendly display names to Tally native collection types
-            var mapping = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                { "List of Ledgers", "Ledger" },
-                { "List of Groups", "Group" },
-                { "List of Voucher Types", "VoucherType" },
-                { "List of Stock Items", "StockItem" },
-                { "List of Stock Groups", "StockGroup" },
-                { "List of Cost Centres", "CostCentre" },
-                { "List of Cost Categories", "CostCategory" },
-                { "List of Currencies", "Currency" },
-                { "List of Budgets", "Budget" },
-                { "List of Units", "Unit" },
-                { "List of Godowns", "Godown" },
-                { "List of Payroll Categories", "PayrollCategory" },
-                { "List of Payroll Cost Centres", "PayrollCostCentre" },
-                { "List of Attendance Types", "AttendanceType" },
-                { "List of Employees", "Employee" },
-                { "Voucher", "Voucher" },
-                { "Day Book", "Voucher" },
-                { "Daybook", "Voucher" }
-            };
-
-            var sb = new StringBuilder();
-            foreach (var c in collList)
-            {
-                var cleanName = c.Replace(" ", "_").Replace("&", "And");
-                var native = mapping.TryGetValue(c, out var n) ? n : c.Replace("List of ", "");
-                sb.AppendLine($"              <NATIVEMETHOD>{cleanName}:$$NumItems:{native}</NATIVEMETHOD>");
-            }
-
-            var envelope = $@"
+            const string envelope = @"
 <ENVELOPE>
   <HEADER>
     <VERSION>1</VERSION>
     <TALLYREQUEST>Export</TALLYREQUEST>
     <TYPE>Collection</TYPE>
-    <ID>AccziteBatchCounts</ID>
+    <ID>AccziteEdition</ID>
   </HEADER>
   <BODY>
     <DESC>
@@ -691,9 +674,10 @@ namespace Acczite20.Services
       </STATICVARIABLES>
       <TDL>
         <TDLMESSAGE>
-          <COLLECTION NAME=""AccziteBatchCounts"">
+          <COLLECTION NAME=""AccziteEdition"" ISMODIFY=""No"">
             <TYPE>Company</TYPE>
-{sb}
+            <NATIVEMETHOD>Name</NATIVEMETHOD>
+            <COMPUTE>AccziteIsEducational : $$LicenseInfo:IsEducationalMode</COMPUTE>
           </COLLECTION>
         </TDLMESSAGE>
       </TDL>
@@ -701,24 +685,128 @@ namespace Acczite20.Services
   </BODY>
 </ENVELOPE>";
 
-            try
+            var doc = TallyValue.LoadXml(await SendEnvelopeAsync(envelope), out _);
+            var value = doc?.Descendants()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("ACCZITEISEDUCATIONAL", StringComparison.OrdinalIgnoreCase))
+                ?.Value?.Trim();
+            var known = _editionUrl == url && _editionEducational;
+            if (string.IsNullOrEmpty(value)) return known; // no answer: keep what we knew, check again next time
+
+            var educational = value.Equals("Yes", StringComparison.OrdinalIgnoreCase);
+            if (educational && !known)
+                _syncMonitor?.AddLog(
+                    "Tally is running in Educational mode, which accepts only the 1st, 2nd and 31st of a month as dates. " +
+                    "Date ranges sent to it are widened to those days: a few extra vouchers may be read, none are missed.",
+                    "WARNING", "TALLY");
+
+            _editionUrl = url;
+            _editionEducational = educational;
+            _editionCheckedAt = DateTime.UtcNow;
+            return educational;
+        }
+
+        /// <summary>Collection names shown on the sync screen that can be counted, and their Tally object type.</summary>
+        private static readonly Dictionary<string, string> CountableTypes = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["List of Ledgers"] = "Ledger",
+            ["List of Groups"] = "Group",
+            ["List of Voucher Types"] = "VoucherType",
+            ["List of Stock Items"] = "StockItem",
+            ["List of Stock Groups"] = "StockGroup",
+            ["List of Cost Centres"] = "CostCentre",
+            ["List of Cost Categories"] = "CostCategory",
+            ["List of Units"] = "Unit",
+            ["List of Godowns"] = "Godown",
+            ["Voucher"] = "Voucher",
+            ["Day Book"] = "Voucher",
+            ["Daybook"] = "Voucher",
+        };
+
+        /// <summary>
+        /// Number of objects in each named collection for the current company, in one request.
+        /// Names that cannot be counted, and any failure, are left out of the result (logged as a
+        /// warning) so the screen shows no number instead of a false 0.
+        /// </summary>
+        public async Task<Dictionary<string, int>> GetMultiCollectionCountsAsync(IEnumerable<string> collections)
+        {
+            var results = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+            // Only names that map to a Tally object type the sync itself reads. Reports such as
+            // "Balance Sheet" have no count, and an unknown TYPE would make Tally refuse the whole
+            // request. A name left out of the result shows no count on screen (not a false 0).
+            var wanted = collections
+                .Where(c => CountableTypes.ContainsKey(c))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (wanted.Count == 0) return results;
+            var types = wanted.Select(c => CountableTypes[c]).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+            // $$NumItems is a computed value, so it needs COMPUTE (NATIVEMETHOD only fetches stored
+            // fields). Each type gets its own small collection; the company comes from
+            // SVCURRENTCOMPANY, the same as every sync request.
+            var computes = new StringBuilder();
+            var counted = new StringBuilder();
+            foreach (var type in types)
             {
-                var response = await SendEnvelopeAsync(envelope);
-                if (string.IsNullOrWhiteSpace(response)) return results;
-
-                var doc = XDocument.Parse(response);
-                foreach (var c in collList)
-                {
-                    var tagName = c.Replace(" ", "_").Replace("&", "And");
-                    var val = doc.Descendants().FirstOrDefault(x => x.Name.LocalName.Equals(tagName, StringComparison.OrdinalIgnoreCase))?.Value;
-                    if (int.TryParse(val, out var count))
-                        results[c] = count;
-                    else
-                        results[c] = 0;
-                }
+                computes.AppendLine($"            <COMPUTE>AccziteCount{type} : $$NumItems:AccziteCountOf{type}</COMPUTE>");
+                counted.AppendLine($"          <COLLECTION NAME=\"AccziteCountOf{type}\" ISMODIFY=\"No\"><TYPE>{type}</TYPE></COLLECTION>");
             }
-            catch { }
 
+            var envelope = $@"
+<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>AccziteCounts</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      {GetStaticVariablesXml()}
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME=""AccziteCounts"" ISMODIFY=""No"">
+            <TYPE>Company</TYPE>
+            <NATIVEMETHOD>Name</NATIVEMETHOD>
+{computes}          </COLLECTION>
+{counted}        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>";
+
+            var response = await SendEnvelopeAsync(envelope);
+            if (string.IsNullOrWhiteSpace(response))
+            {
+                _syncMonitor?.AddLog("Could not count Tally collections: Tally did not answer.", "WARNING", "TALLY");
+                return results;
+            }
+
+            var doc = TallyValue.LoadXml(response, out var parseError);
+            var refusal = TallyValue.LineError(doc);
+            if (doc == null || refusal != null)
+            {
+                _syncMonitor?.AddLog($"Could not count Tally collections: {refusal ?? parseError}", "WARNING", "TALLY");
+                return results;
+            }
+
+            // One COMPANY row per loaded company; the counts are for the current company, so prefer its row.
+            var rows = doc.Descendants().Where(e => e.Name.LocalName.Equals("COMPANY", StringComparison.OrdinalIgnoreCase)
+                                                    && e.Elements().Any(x => x.Name.LocalName.StartsWith("ACCZITECOUNT", StringComparison.OrdinalIgnoreCase))).ToList();
+            var current = SessionManager.Instance.TallyCompanyName?.Trim();
+            var row = rows.FirstOrDefault(r => string.Equals(TallyValue.Get(r, "NAME"), current, StringComparison.OrdinalIgnoreCase)) ?? rows.FirstOrDefault();
+            if (row == null)
+            {
+                _syncMonitor?.AddLog("Could not count Tally collections: no company is open in Tally.", "WARNING", "TALLY");
+                return results;
+            }
+
+            foreach (var name in wanted)
+            {
+                var value = TallyValue.Get(row, "AccziteCount" + CountableTypes[name]);
+                if (int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var count))
+                    results[name] = count;
+            }
             return results;
         }
 
@@ -730,7 +818,10 @@ namespace Acczite20.Services
                 if (lease == null) return null;
 
                 using var reader = new System.IO.StreamReader(lease.Stream);
-                return await reader.ReadToEndAsync();
+                var clean = TallyXmlText.Clean(await reader.ReadToEndAsync(), out var removed);
+                if (removed > 0)
+                    _syncMonitor?.AddLog($"Removed {removed:N0} control characters that XML does not allow from Tally's reply for {collectionOrReport}.", "DEBUG", "TALLY");
+                return clean;
             }
             catch (Exception ex)
             {
@@ -771,6 +862,19 @@ namespace Acczite20.Services
             if (isCollection)
             {
                 var collectionTdl = GetSingleCollectionTdl(collectionOrReport);
+
+                // A date range only goes with a collection that filters by date, or when the caller
+                // asked for one. Master lists (ledgers, groups, …) get neither the range nor the
+                // date formula: real TallyPrime EDU 1.1.7.2 stopped answering (one core at 100%,
+                // no reply, needed a restart) when the ledger list was sent with a range of
+                // yesterday–today, and answered instantly without it.
+                var filtersByDate = (customTdl ?? collectionTdl).Contains("AccziteDateFilter", StringComparison.Ordinal);
+                var sendDates = filtersByDate || fromDate != null || toDate != null;
+                var dateFilterTdl = filtersByDate ? @"
+            <SYSTEM TYPE=""Formulae"" NAME=""AccziteDateFilter"">
+               ($Date &gt;= ##SVFROMDATE) AND ($Date &lt;= ##SVTODATE)
+            </SYSTEM>" : "";
+
                 if (!string.IsNullOrEmpty(idList))
                 {
                     collectionTdl = collectionTdl.Replace(
@@ -784,7 +888,8 @@ namespace Acczite20.Services
               $$Contains:("",""+##AccziteIdList+"",""):("",""+$$String:$MASTERID+"","")
             </SYSTEM>";
 
-                var varsXml = GetStaticVariablesXml(from, to, idList);
+                if (sendDates) await IsEducationalModeAsync(); // decides how GetStaticVariablesXml writes the range
+                var varsXml = sendDates ? GetStaticVariablesXml(from, to, idList) : GetStaticVariablesXml(null, null, idList);
                 if (variables != null)
                 {
                     foreach (var kv in variables)
@@ -807,10 +912,7 @@ namespace Acczite20.Services
         <TDL>
           <TDLMESSAGE>
             {customTdl ?? collectionTdl}
-            {idFilterTdl}
-            <SYSTEM TYPE=""Formulae"" NAME=""AccziteDateFilter"">
-               ($Date &gt;= ##SVFROMDATE) AND ($Date &lt;= ##SVTODATE)
-            </SYSTEM>
+            {idFilterTdl}{dateFilterTdl}
           </TDLMESSAGE>
         </TDL>
     </DESC>
@@ -819,6 +921,7 @@ namespace Acczite20.Services
             }
             else
             {
+                await IsEducationalModeAsync(); // reports always carry a range
                 envelope = $@"
 <ENVELOPE>
   <HEADER><TALLYREQUEST>Export Data</TALLYREQUEST></HEADER>
@@ -896,6 +999,7 @@ namespace Acczite20.Services
 
             var from = query.From.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
             var to = query.To.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
+            await IsEducationalModeAsync(); // decides how GetStaticVariablesXml writes the range
 
             var envelope = $@"
 <ENVELOPE>
@@ -962,6 +1066,7 @@ namespace Acczite20.Services
             HttpResponseMessage? response = null;
             CancellationTokenSource? timeout = null;
             bool releaseGate = true;
+            var waited = new System.Diagnostics.Stopwatch();
             try
             {
                 var adaptiveDelay = CurrentDelayMs(isStream: true);
@@ -978,6 +1083,7 @@ namespace Acczite20.Services
                 timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(RequestTimeout(export: true));
 
+                waited.Start();
                 response = await _exportHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
 
                 if (!response.IsSuccessStatusCode)
@@ -1016,7 +1122,7 @@ namespace Acczite20.Services
             }
             catch (Exception ex)
             {
-                RecordException(ex);
+                RecordException(ex, label, waited.Elapsed, RequestTimeout(export: true));
                 return null;
             }
             finally
@@ -1353,7 +1459,37 @@ namespace Acczite20.Services
         }
 
         /// <summary>Classifies an exception and records the appropriate failure weight.</summary>
-        private void RecordException(Exception ex)
+        /// <summary>
+        /// The request's name for the log: the collection ID or report name in the envelope.
+        /// </summary>
+        private static string RequestLabel(string envelope)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(envelope, @"<(ID|REPORTNAME)>\s*([^<]{1,80}?)\s*</\1>", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return m.Success ? m.Groups[2].Value : "request";
+        }
+
+        /// <summary>
+        /// The whole cause of a failed request, for the log. HttpClient's own message ("An error
+        /// occurred while sending the request") hides it; the inner exceptions say whether the
+        /// connection was refused, reset or cut off, and our own timeout shows as a cancellation.
+        /// </summary>
+        internal static string ExplainException(Exception ex, TimeSpan? timeout = null)
+        {
+            if (ex is OperationCanceledException && timeout is { } t)
+                return $"no answer within {t.TotalSeconds:N0} s";
+
+            var parts = new List<string>();
+            for (var e = ex; e != null && parts.Count < 4; e = e.InnerException)
+            {
+                var m = e.Message.Trim();
+                if (e is HttpRequestException hre && hre.HttpRequestError != HttpRequestError.Unknown) m += $" [{hre.HttpRequestError}]";
+                if (e is System.Net.Sockets.SocketException se) m += $" [{se.SocketErrorCode}]";
+                if (m.Length > 0 && !parts.Contains(m)) parts.Add(m);
+            }
+            return string.Join(" → ", parts);
+        }
+
+        private void RecordException(Exception ex, string? label = null, TimeSpan? elapsed = null, TimeSpan? timeout = null)
         {
             // HttpClient wraps the socket error, so look inside it.
             var se = ex as System.Net.Sockets.SocketException
@@ -1379,7 +1515,9 @@ namespace Acczite20.Services
             {
                 RecordFailureWeighted(1);
             }
-            _syncMonitor?.AddLog($"Tally error: {ex.Message}", "ERROR", "TALLY");
+            var where = label == null ? "" : $" on {label}";
+            var after = elapsed == null ? "" : $" after {elapsed.Value.TotalSeconds:N1} s";
+            _syncMonitor?.AddLog($"Tally error{where}{after}: {ExplainException(ex, timeout)}", "ERROR", "TALLY");
         }
 
         /// <summary>
@@ -1517,7 +1655,7 @@ namespace Acczite20.Services
             }
             catch (Exception ex)
             {
-                RecordException(ex);
+                RecordException(ex, RequestLabel(envelope), timeout: RequestTimeout(export: false));
                 return null;
             }
             finally
@@ -1566,7 +1704,7 @@ namespace Acczite20.Services
             }
             catch (Exception ex)
             {
-                RecordException(ex);
+                RecordException(ex, RequestLabel(envelope), timeout: RequestTimeout(export: true));
                 return null;
             }
             finally
@@ -1575,38 +1713,8 @@ namespace Acczite20.Services
             }
         }
 
-        private static string SanitizeXml(string? xml)
-        {
-            if (string.IsNullOrEmpty(xml)) return string.Empty;
-            
-            // Fast scan for illegal characters
-            bool hasBadChar = false;
-            foreach (char c in xml)
-            {
-                if (!((c >= 0x20 && c <= 0xD7FF) || 
-                      c == 0x09 || c == 0x0A || c == 0x0D || 
-                      (c >= 0xE000 && c <= 0xFFFD)))
-                {
-                    hasBadChar = true;
-                    break;
-                }
-            }
-
-            if (!hasBadChar) return xml;
-
-            // Efficient StringBuilder sanitization for large strings
-            var sb = new StringBuilder(xml.Length);
-            foreach (char c in xml)
-            {
-                if ((c >= 0x20 && c <= 0xD7FF) || 
-                    c == 0x09 || c == 0x0A || c == 0x0D || 
-                    (c >= 0xE000 && c <= 0xFFFD))
-                {
-                    sb.Append(c);
-                }
-            }
-            return sb.ToString();
-        }
+        // Same rules as every other Tally reply; keeps valid surrogate pairs, which the old copy dropped.
+        private static string SanitizeXml(string? xml) => TallyXmlText.Clean(xml);
 
         private string GetStaticVariablesXml(string? fromDate = null, string? toDate = null, string? idList = null, bool includeExplode = false)
         {
@@ -1617,9 +1725,15 @@ namespace Acczite20.Services
                 ? $"<SVCURRENTCOMPANY>{System.Security.SecurityElement.Escape(company)}</SVCURRENTCOMPANY>" 
                 : "";
             
+            // TYPE="Date" is required: without it Tally does not read the value as a date, and a
+            // filter such as ($Date >= ##SVFROMDATE) matched every voucher, so each sync window
+            // downloaded the whole company again. In Educational mode the range is widened to the
+            // days Tally accepts (see TallyDates).
+            var educational = _editionUrl == TallyUrl && _editionEducational;
+            var (from, to) = TallyDates.ForRequest(fromDate, toDate, educational);
             var dateVars = "";
-            if (!string.IsNullOrEmpty(fromDate)) dateVars += $"<SVFROMDATE>{fromDate}</SVFROMDATE>";
-            if (!string.IsNullOrEmpty(toDate)) dateVars += $"<SVTODATE>{toDate}</SVTODATE>";
+            if (!string.IsNullOrEmpty(from)) dateVars += $"<SVFROMDATE TYPE=\"Date\">{from}</SVFROMDATE>";
+            if (!string.IsNullOrEmpty(to)) dateVars += $"<SVTODATE TYPE=\"Date\">{to}</SVTODATE>";
 
             var explodeVar = includeExplode ? "<EXPLODEFLAG>Yes</EXPLODEFLAG>" : "";
             var idVars = string.IsNullOrEmpty(idList) ? "" : $"<AccziteIdList>{idList}</AccziteIdList>";
@@ -1742,8 +1856,10 @@ namespace Acczite20.Services
             if (xml == null)
                 throw new TallyRequestException($"Tally did not return {collectionId}.");
 
-            var doc = TallyValue.LoadXml(xml)
-                      ?? throw new TallyRequestException($"Tally returned unreadable XML for {collectionId}.");
+            // The caller logs the exception, so the reason (parser message, line, position and a
+            // short excerpt) travels in it rather than being logged twice.
+            var doc = TallyValue.LoadXml(xml, out var parseError)
+                      ?? throw new TallyRequestException($"Tally returned unreadable XML for {collectionId} ({xml.Length:N0} characters): {parseError}");
             var lineError = TallyValue.LineError(doc);
             if (lineError != null)
                 throw new TallyRequestException($"Tally refused {collectionId}: {lineError}");

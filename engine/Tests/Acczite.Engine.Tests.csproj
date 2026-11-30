@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- Unit tests for the engine's licence rules. Compiles the pure licence files directly,
-       so the tests stay fast and do not need the whole engine. Run: dotnet test engine/Tests -->
+  <!-- Unit tests for the engine's licence rules and for reading Tally's XML. Compiles the pure
+       files directly, so the tests stay fast and do not need the whole engine. Run: dotnet test engine/Tests -->
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
     <Nullable>enable</Nullable>
@@ -13,6 +13,9 @@
     <Compile Include="..\Licensing\LicenceModels.cs" Link="Licensing\LicenceModels.cs" />
     <Compile Include="..\Licensing\LicenceDecider.cs" Link="Licensing\LicenceDecider.cs" />
     <Compile Include="..\Licensing\LicenceStatementVerifier.cs" Link="Licensing\LicenceStatementVerifier.cs" />
+    <Compile Include="..\..\Services\Sync\TallyXmlText.cs" Link="Tally\TallyXmlText.cs" />
+    <Compile Include="..\..\Services\Sync\TallyValue.cs" Link="Tally\TallyValue.cs" />
+    <Compile Include="..\..\Services\Sync\TallyDates.cs" Link="Tally\TallyDates.cs" />
   </ItemGroup>
 
   <ItemGroup>
