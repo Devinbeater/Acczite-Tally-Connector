@@ -1,0 +1,62 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Unit tests for the shared sync code. Compiles the same source files as engine/ (linked,
+    HEADLESS, no WPF), so it runs anywhere .NET 8 runs: `dotnet test tests/Acczite.Sync.Tests`.
+    End-to-end tests against a fake Tally server live in ../e2e.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>Acczite.Sync.Tests</RootNamespace>
+    <DefineConstants>$(DefineConstants);HEADLESS</DefineConstants>
+    <NoWarn>$(NoWarn);CA1416;CS8618;CS8600;CS8601;CS8602;CS8603;CS8604;CS8619;CS8625;CS1998;CS0168;CS0219;CS0414;CS0649;CS0169</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\Core\**\*.cs" LinkBase="Shared\Core" />
+    <Compile Include="..\..\Data\**\*.cs" LinkBase="Shared\Data" />
+    <Compile Include="..\..\Infrastructure\**\*.cs" LinkBase="Shared\Infrastructure" />
+    <Compile Include="..\..\Models\**\*.cs" LinkBase="Shared\Models" />
+    <Compile Include="..\..\MongoDocuments\**\*.cs" LinkBase="Shared\MongoDocuments" />
+    <Compile Include="..\..\Services\**\*.cs" LinkBase="Shared\Services" />
+    <Compile Remove="..\..\Services\Navigation\**" />
+    <Compile Remove="..\..\Services\Commands\**" />
+    <Compile Remove="..\..\Services\RelayCommand.cs" />
+    <Compile Remove="..\..\Services\TallyIntegrationService.cs" />
+    <Compile Remove="..\..\Services\Sync\TallyMasterSyncService_cleaned.cs" />
+    <Compile Remove="..\..\Services\Sync\TallyMasterSyncService_fixed.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Real Tally output committed at the repo root, used as test input. -->
+    <None Include="..\..\DayBook-utf8.xml" Link="Samples\DayBook-utf8.xml" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\response.xml" Link="Samples\response.xml" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\vchtypes_coll_response.xml" Link="Samples\vchtypes_coll_response.xml" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+    <PackageReference Include="BCrypt.Net-Next" Version="4.1.0" />
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.0" />
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="6.0.2" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="8.0.13" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="8.0.13" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="8.0.13" />
+    <PackageReference Include="Microsoft.Extensions.Configuration" Version="9.0.7" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="9.0.2" />
+    <PackageReference Include="Microsoft.Extensions.Logging" Version="9.0.7" />
+    <PackageReference Include="MongoDB.Driver" Version="3.7.0" />
+    <PackageReference Include="MySqlConnector" Version="2.4.0" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="Pomelo.EntityFrameworkCore.MySql" Version="8.0.3" />
+    <PackageReference Include="System.Data.Odbc" Version="8.0.1" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  </ItemGroup>
+
+</Project>

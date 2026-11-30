@@ -91,7 +91,7 @@ namespace Acczite20.Services.Sync
             try
             {
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                int count = await action();
+                int count = await WithRetryAsync(name, action, ct);
                 if (count > 0)
                 {
                     _syncMonitor.TotalRecordsSynced += count;
@@ -104,6 +104,31 @@ namespace Acczite20.Services.Sync
                 _log.LogError(ex, "Master phase failed: {Phase}", name);
                 _syncMonitor.AddLog($"{name} failed: {ex.Message}", "ERROR", "MASTERS");
                 throw new InvalidOperationException($"Master sync failed at {name}: {ex.Message}", ex);
+            }
+        }
+
+        /// <summary>
+        /// Retries a master list when Tally did not answer (a busy Tally, or a network blip on a
+        /// remote/VCC connection). A refusal from Tally is not retried.
+        /// </summary>
+        private async Task<int> WithRetryAsync(string name, Func<Task<int>> action, CancellationToken ct)
+        {
+            var delays = TallyXmlService.IsLocalTally
+                ? new[] { TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(20) }
+                : new[] { TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(120) };
+
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    return await action();
+                }
+                catch (TallyRequestException ex) when (ex.Transient && attempt < delays.Length)
+                {
+                    _syncMonitor.AddLog($"{name}: {ex.Message} Retrying in {delays[attempt].TotalSeconds:0}s.", "WARNING", "MASTERS");
+                    await Task.Delay(delays[attempt], ct);
+                    if (TallyXmlService.IsCircuitOpen()) _xml.ResetThrottle();
+                }
             }
         }
 

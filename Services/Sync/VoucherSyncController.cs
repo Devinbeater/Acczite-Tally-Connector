@@ -30,10 +30,19 @@ namespace Acczite20.Services.Sync
     /// </summary>
     public sealed class VoucherSyncController
     {
-        private static readonly TimeSpan[] RetryDelays =
+        // Tally on this PC: about a minute of retries. Tally over a network (VCC port forward,
+        // VPN, hosted server): about seven minutes, so an internet blip does not end a long sync.
+        private static readonly TimeSpan[] LocalRetryDelays =
         {
             TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(45)
         };
+        private static readonly TimeSpan[] RemoteRetryDelays =
+        {
+            TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(60),
+            TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(180)
+        };
+
+        private static TimeSpan[] RetryDelays => TallyXmlService.IsLocalTally ? LocalRetryDelays : RemoteRetryDelays;
 
         private readonly VoucherSyncChunkScheduler _scheduler;
         private readonly TallyVoucherRequestExecutor _executor;
@@ -126,18 +135,23 @@ namespace Acczite20.Services.Sync
                 }
                 catch (Exception ex) when (IsTransient(ex) && attempt < RetryDelays.Length)
                 {
+                    var delays = RetryDelays;
                     _syncMonitor.LiveRetries = attempt + 1;
                     if (attempt >= 1)
                     {
-                        _scheduler.ActivateSafeMode();
-                        _syncMonitor.AddLog("Repeated Tally errors: switching to one day per request and smaller batches.", "WARNING", "SCHEDULER");
+                        // Smaller requests while Tally struggles; the window grows back once it
+                        // answers normally (Safe mode, chosen by the user, stays at one day).
+                        _scheduler.ReduceVoucherCapAndWindow();
+                        _syncMonitor.AddLog($"Repeated Tally errors: smaller requests for now ({_scheduler.WindowDays} day window, {_scheduler.MaxVouchersPerChunk} vouchers per batch).", "WARNING", "SCHEDULER");
                     }
-                    var delay = RetryDelays[attempt];
-                    _syncMonitor.AddLog($"Tally request failed for {query}: {ex.Message} Retrying in {delay.TotalSeconds:0}s ({attempt + 1}/{RetryDelays.Length}).", "WARNING", "SCHEDULER");
+                    var delay = delays[attempt];
+                    _syncMonitor.AddLog($"Tally request failed for {query}: {ex.Message} Retrying in {delay.TotalSeconds:0}s ({attempt + 1}/{delays.Length}).", "WARNING", "SCHEDULER");
+                    _syncControl.BumpProgress(orgId, runId, $"Waiting to retry Tally ({attempt + 1}/{delays.Length})");
                     await Task.Delay(delay, ct);
 
-                    // Give Tally a clean slate after waiting, rather than a still-open circuit.
-                    if (TallyXmlService.IsCircuitOpen() && attempt + 1 == RetryDelays.Length)
+                    // We have just waited: let the retry actually reach Tally instead of being
+                    // stopped by our own circuit breaker, which opened on the same failures.
+                    if (TallyXmlService.IsCircuitOpen())
                         _tallyService.ResetThrottle();
                 }
             }

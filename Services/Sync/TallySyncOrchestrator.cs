@@ -88,6 +88,9 @@ namespace Acczite20.Services.Sync
         private readonly IMongoProjector _projector;
         private readonly ISyncLockProvider _lockProvider;
         private readonly ISyncControlService _control;
+        private readonly ISyncPermissionGate _permissionGate;
+        private DateTimeOffset _lastPermissionCheck = DateTimeOffset.MinValue;
+        private SyncOwner _currentOwner;
 
         private Guid _currentRunId;
         private bool _isSyncRunning;
@@ -96,6 +99,13 @@ namespace Acczite20.Services.Sync
 
         public bool IsSyncRunning => _isSyncRunning;
         public bool IsContinuousSyncRunning => _continuousSyncCts != null;
+
+        /// <summary>
+        /// Set when the last run on this instance was refused or stopped by the permission gate
+        /// (licence), with the gate's reason; null otherwise. Lets a host show licence wording
+        /// instead of a generic failure. Cleared when the next run starts.
+        /// </summary>
+        public string? LastBlockReason { get; private set; }
 
         public TallySyncOrchestrator(
             ILogger<TallySyncOrchestrator> logger,
@@ -109,8 +119,11 @@ namespace Acczite20.Services.Sync
             TallyCompanyService tallyCompanyService,
             DeadLetterReplayService replayService,
             IMongoProjector projector,
-            ISyncControlService control)
+            ISyncControlService control,
+            ISyncPermissionGate? permissionGate = null)
         {
+            // Hosts that register no gate (the WPF app today) allow every sync.
+            _permissionGate = permissionGate ?? AllowAllSyncPermissionGate.Instance;
             _logger = logger;
             _tallyService = tallyService;
             _xmlParser = xmlParser;
@@ -146,6 +159,7 @@ namespace Acczite20.Services.Sync
             public int Saved { get; set; }
             public int Rejected { get; set; }
             public int Deleted { get; set; }
+            public int MastersSaved { get; set; }
         }
 
         private sealed class VoucherCursor
@@ -218,6 +232,17 @@ namespace Acczite20.Services.Sync
                 return SyncRunResult.Failed;
             }
 
+            // Every way of starting a sync (manual, background cycle, continuous loop, dead-letter
+            // retry) passes here, so the permission gate (licence) covers all of them.
+            LastBlockReason = null;
+            var permission = await AskPermissionAsync(orgId, owner, ct);
+            if (!permission.Allowed)
+            {
+                LastBlockReason = permission.Reason ?? "not permitted";
+                _syncMonitor.FailRun($"Sync blocked: {permission.Reason}");
+                return SyncRunResult.Failed;
+            }
+
             if (!_control.TryStart(orgId, owner, runId))
             {
                 AddLog(orgId, runId, $"A sync is already running ({_control.GetState(orgId).Owner}). Ignoring this request.", "WARNING", "CONCURRENCY");
@@ -226,6 +251,7 @@ namespace Acczite20.Services.Sync
 
             _isSyncRunning = true;
             _currentRunId = runId;
+            _currentOwner = owner;
 
             var state = _control.GetState(orgId);
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, state.Cts.Token);
@@ -307,7 +333,10 @@ namespace Acczite20.Services.Sync
                     {
                         _control.UpdateHeartbeat(orgId, runId, "Syncing Masters");
                         _syncMonitor.SetStage("Masters Sync", "Groups, ledgers, voucher types, stock…", 20, true);
+                        var mastersBefore = _syncMonitor.TotalRecordsSynced;
                         await _masterSyncService.SyncAllMastersAsync(orgId, force: localLedgers == 0, effectiveCt);
+                        // Read now: voucher saves later overwrite the monitor's running total.
+                        ctx.MastersSaved = _syncMonitor.TotalRecordsSynced - mastersBefore;
                         if (ctx.Tally.AltMstId > 0) cursor.LastMasterAlterId = ctx.Tally.AltMstId;
                     }
                 }
@@ -335,7 +364,7 @@ namespace Acczite20.Services.Sync
                 _control.EnsureOwnership(orgId, runId);
                 _syncMonitor.CompleteRun(
                     $"Sync finished in {ctx.Stopwatch.Elapsed.TotalSeconds:0}s. Vouchers saved: {ctx.Saved}, removed (deleted in Tally): {ctx.Deleted}, " +
-                    $"waiting for retry: {ctx.Rejected}. Masters: {_syncMonitor.TotalRecordsSynced}.");
+                    $"waiting for retry: {ctx.Rejected}. Masters updated: {ctx.MastersSaved}.");
                 AddLog(orgId, runId, $"Sync complete. Saved {ctx.Saved}, removed {ctx.Deleted}, queued for retry {ctx.Rejected}.", "SUCCESS");
                 return SyncRunResult.Started;
             }
@@ -590,6 +619,18 @@ namespace Acczite20.Services.Sync
         /// </summary>
         private async Task ProcessResultAsync(RunContext ctx, VoucherFetchResult result, VoucherQuery? window, CancellationToken ct)
         {
+            // A long sync re-asks the gate now and then, so permission withdrawn mid-run
+            // (e.g. a licence that expired) stops it before more is written.
+            if (DateTimeOffset.UtcNow - _lastPermissionCheck >= SyncPermissionGateDefaults.RecheckInterval)
+            {
+                var permission = await AskPermissionAsync(ctx.OrgId, _currentOwner, ct);
+                if (!permission.Allowed)
+                {
+                    LastBlockReason = permission.Reason ?? "not permitted";
+                    throw new SyncBlockedException($"Sync blocked: {permission.Reason}");
+                }
+            }
+
             if (result.MaxAlterId > ctx.MaxAlterSeen) ctx.MaxAlterSeen = result.MaxAlterId;
 
             var ready = new List<Voucher>(result.Vouchers.Count);
@@ -1058,6 +1099,32 @@ namespace Acczite20.Services.Sync
         {
             _control.EnsureOwnership(orgId, runId);
             ct.ThrowIfCancellationRequested();
+        }
+
+        /// <summary>Asks the gate; an exception from it counts as "blocked" (never fail open).</summary>
+        private async Task<SyncPermission> AskPermissionAsync(Guid orgId, SyncOwner owner, CancellationToken ct)
+        {
+            SyncPermission permission;
+            try
+            {
+                permission = await _permissionGate.CheckAsync(orgId, owner, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Sync permission check failed");
+                permission = SyncPermission.Block("the licence could not be checked.");
+            }
+
+            _lastPermissionCheck = DateTimeOffset.UtcNow;
+            if (permission.Allowed && permission.WouldBlock)
+                _syncMonitor.AddLog($"Licence check would block this sync once enforcement is on: {permission.Reason}", "WARNING", "LICENCE");
+            if (!permission.Allowed)
+                _syncMonitor.AddLog($"Sync blocked: {permission.Reason}", "ERROR", "LICENCE");
+            return permission;
         }
 
         private static Guid DeterministicGuid(string input)

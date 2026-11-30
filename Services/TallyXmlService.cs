@@ -1740,10 +1740,10 @@ namespace Acczite20.Services
         {
             var xml = await ExportCollectionXmlAsync(collectionId, isCollection: true);
             if (xml == null)
-                throw new TallyRequestException($"Tally did not return {collectionId}.");
+                throw new TallyRequestException($"Tally did not return {collectionId}.", transient: true);
 
             var doc = TallyValue.LoadXml(xml)
-                      ?? throw new TallyRequestException($"Tally returned unreadable XML for {collectionId}.");
+                      ?? throw new TallyRequestException($"Tally returned unreadable XML for {collectionId}.", transient: true);
             var lineError = TallyValue.LineError(doc);
             if (lineError != null)
                 throw new TallyRequestException($"Tally refused {collectionId}: {lineError}");

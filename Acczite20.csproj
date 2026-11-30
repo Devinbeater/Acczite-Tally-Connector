@@ -52,13 +52,14 @@
 		</None>
 	</ItemGroup>
 
-	<!-- Headless engine and Electron desktop app live in their own projects. -->
+	<!-- Headless engine, Electron desktop app and tests live in their own projects. -->
 	<ItemGroup>
 		<Compile Remove="engine\**" />
 		<Compile Remove="desktop\**" />
-		<Page Remove="engine\**;desktop\**" />
-		<None Remove="engine\**;desktop\**" />
-		<EmbeddedResource Remove="engine\**;desktop\**" />
+		<Compile Remove="tests\**" />
+		<Page Remove="engine\**;desktop\**;tests\**" />
+		<None Remove="engine\**;desktop\**;tests\**" />
+		<EmbeddedResource Remove="engine\**;desktop\**;tests\**" />
 	</ItemGroup>
 
 	<!-- Exclude legacy files -->
