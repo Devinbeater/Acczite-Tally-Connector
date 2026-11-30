@@ -30,14 +30,22 @@ namespace Acczite20.Infrastructure
             }
             else if (dbType.Equals("MongoDB", StringComparison.OrdinalIgnoreCase))
             {
-                // MongoDB is handled via MongoService, EF used as fallback cache
-                builder.UseInMemoryDatabase("AccziteMongoCache");
+                // MongoDB data is written by MongoService. EF's in-memory store only remembers sync
+                // state: the master-list fingerprints and the ledgers the voucher sync looks up. It
+                // must belong to one MongoDB database. A single shared store made a sync into a second
+                // database (chosen without restarting the app) skip every master list as "unchanged",
+                // so that database got vouchers but no ledgers, groups or voucher types.
+                builder.UseInMemoryDatabase(MongoCacheName(connectionString));
             }
             else
             {
                 throw new NotSupportedException($"Database provider '{dbType}' is not supported.");
             }
         }
+
+        /// <summary>Name of the in-memory store kept for one MongoDB database (no credentials in it).</summary>
+        public static string MongoCacheName(string connectionString) =>
+            "AccziteMongoCache:" + Acczite20.Services.MongoDatabaseName.Identity(connectionString);
 
         private static ServerVersion GetMySqlServerVersion(string connectionString)
         {

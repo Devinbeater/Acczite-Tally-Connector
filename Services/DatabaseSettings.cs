@@ -121,18 +121,7 @@ namespace Acczite20.Services
         public string ResolveDatabaseName()
         {
             if (IsMongo)
-            {
-                try
-                {
-                    var name = MongoUrl.Create(MongoUri.Trim()).DatabaseName;
-                    if (!string.IsNullOrWhiteSpace(name))
-                        return name;
-                }
-                catch
-                {
-                }
-                return DefaultMongoDatabase;
-            }
+                return MongoDatabaseName.Resolve(MongoUri);
 
             return (Database ?? string.Empty).Trim();
         }
