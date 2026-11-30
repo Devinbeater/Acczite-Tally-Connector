@@ -16,9 +16,12 @@
     <Compile Include="..\..\Services\Sync\TallyXmlText.cs" Link="Tally\TallyXmlText.cs" />
     <Compile Include="..\..\Services\Sync\TallyValue.cs" Link="Tally\TallyValue.cs" />
     <Compile Include="..\..\Services\Sync\TallyDates.cs" Link="Tally\TallyDates.cs" />
+    <Compile Include="..\..\Services\MongoDatabaseName.cs" Link="Database\MongoDatabaseName.cs" />
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Same version as the engine and the WPF app: MongoDatabaseName parses URIs with it. -->
+    <PackageReference Include="MongoDB.Driver" Version="3.7.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />

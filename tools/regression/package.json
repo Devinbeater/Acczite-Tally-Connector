@@ -1,0 +1,9 @@
+{
+  "name": "acczite-regression",
+  "private": true,
+  "description": "End-to-end checks that drive the built Electron app against a real TallyPrime. See README.md.",
+  "type": "module",
+  "dependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

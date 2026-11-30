@@ -145,6 +145,13 @@ namespace Acczite20.Services
         private static DateTime _circuitOpenedAt        = DateTime.MinValue;
         private static bool _probeInFlight              = false;
 
+        // The Tally address the state above belongs to. Failures at one address say nothing about
+        // another: right after sign-in the engine checks the default 127.0.0.1:9000, and a refusal
+        // there used to pause every request for 180 s, including those to the address the user then
+        // saved. So when the configured address changes the state starts afresh, and the answer to a
+        // request sent to an earlier address is not counted (see IsCurrentEndpoint).
+        private static string? _circuitEndpoint;
+
         // ── Consecutive-slow cooldown ──────────────────────────────────────────────
         // If the last N responses all took > SlowPenaltyThresholdMs (8s), Tally is in
         // a slow-death spiral. Force a 15s hard pause before the next request.
@@ -1043,6 +1050,7 @@ namespace Acczite20.Services
         /// </summary>
         private async Task<TallyXmlStreamLease?> SendStreamAsync(string envelope, string label, CancellationToken ct)
         {
+            FollowConfiguredEndpoint();
             if (IsCircuitOpen())
             {
                 _syncMonitor?.AddLog($"Circuit breaker {_circuitState} ({CircuitCooldownRemaining()}s remaining).", "WARNING", "CIRCUIT");
@@ -1067,6 +1075,7 @@ namespace Acczite20.Services
             CancellationTokenSource? timeout = null;
             bool releaseGate = true;
             var waited = new System.Diagnostics.Stopwatch();
+            string? endpoint = null; // where the request went, set just before it is sent
             try
             {
                 var adaptiveDelay = CurrentDelayMs(isStream: true);
@@ -1079,6 +1088,7 @@ namespace Acczite20.Services
                 TryWriteDebugFile("tally_request_stream.xml", envelope);
                 _syncMonitor?.AddLog($"[TALLY→] {label} | company={SessionManager.Instance.TallyCompanyName}", "DEBUG", "TALLY");
 
+                endpoint = ConfiguredEndpoint();
                 using var request = NewTallyRequest(envelope);
                 timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(RequestTimeout(export: true));
@@ -1088,13 +1098,13 @@ namespace Acczite20.Services
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    RecordFailureWeighted(1);
+                    RecordFailureWeighted(1, endpoint);
                     _syncMonitor?.AddLog($"Tally answered HTTP {(int)response.StatusCode} for {label}.", "ERROR", "TALLY");
                     return null;
                 }
 
                 var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
-                RecordSuccess();
+                RecordSuccess(endpoint);
 
                 releaseGate = false;
                 var heldResponse = response;
@@ -1122,7 +1132,7 @@ namespace Acczite20.Services
             }
             catch (Exception ex)
             {
-                RecordException(ex, label, waited.Elapsed, RequestTimeout(export: true));
+                RecordException(ex, label, waited.Elapsed, RequestTimeout(export: true), endpoint);
                 return null;
             }
             finally
@@ -1348,8 +1358,48 @@ namespace Acczite20.Services
 
         // ── Circuit Breaker state machine ─────────────────────────────────────────
 
+        private static string ConfiguredEndpoint() =>
+            BuildTallyEndpoint(SessionManager.Instance.TallyHost, SessionManager.Instance.TallyXmlPort).Url;
+
+        /// <summary>True when <paramref name="endpoint"/> (where a request was sent) is still the configured address.</summary>
+        private static bool IsCurrentEndpoint(string? endpoint) =>
+            endpoint == null || string.Equals(endpoint, ConfiguredEndpoint(), StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Moves the breaker state to the configured address. When it differs from the address the
+        /// state was built at, everything is reset and the previous address is returned; otherwise null.
+        /// Works however the address was changed (the Electron app's settings or the WPF app's).
+        /// </summary>
+        private static string? FollowConfiguredEndpointCore()
+        {
+            var current = ConfiguredEndpoint();
+            var previous = System.Threading.Interlocked.Exchange(ref _circuitEndpoint, current);
+            if (previous == null || string.Equals(previous, current, StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            _circuitState = CircuitState.Closed;
+            _probeInFlight = false;
+            _warmingSuccesses = 0;
+            System.Threading.Interlocked.Exchange(ref _consecutiveFailures, 0);
+            System.Threading.Interlocked.Exchange(ref _consecutiveSlowCount, 0);
+            System.Threading.Interlocked.Exchange(ref _extraDelayMs, 0);
+            _editionCheckedAt = DateTime.MinValue;
+            return previous;
+        }
+
+        /// <summary>Same as <see cref="FollowConfiguredEndpointCore"/>, and says so in the sync log.</summary>
+        private void FollowConfiguredEndpoint()
+        {
+            var previous = FollowConfiguredEndpointCore();
+            if (previous != null)
+                _syncMonitor?.AddLog(
+                    $"Tally address changed from {previous} to {ConfiguredEndpoint()}. Problems at the old address no longer count, so requests go out at once.",
+                    "INFO", "CIRCUIT");
+        }
+
         public static bool IsCircuitOpen()
         {
+            FollowConfiguredEndpointCore();
             if (_circuitState == CircuitState.Closed || _circuitState == CircuitState.Warming)
                 return false;
 
@@ -1397,8 +1447,10 @@ namespace Acczite20.Services
             return isStream ? delay + StreamExtraCostMs : delay;
         }
 
-        private void RecordSuccess()
+        private void RecordSuccess(string? endpoint = null)
         {
+            if (!IsCurrentEndpoint(endpoint)) return; // an answer from the previous address proves nothing about this one
+
             if (_circuitState == CircuitState.HalfOpen)
             {
                 // Probe OK — enter Warming instead of snapping back to full speed
@@ -1430,8 +1482,16 @@ namespace Acczite20.Services
         /// Records a failure with a given weight. Different failure types carry different weights
         /// so the breaker reacts proportionally to severity.
         /// </summary>
-        private void RecordFailureWeighted(int weight)
+        private void RecordFailureWeighted(int weight, string? endpoint = null)
         {
+            if (!IsCurrentEndpoint(endpoint))
+            {
+                _syncMonitor?.AddLog(
+                    $"A request to the previous Tally address {endpoint} failed after the address was changed; not counted against {ConfiguredEndpoint()}.",
+                    "DEBUG", "CIRCUIT");
+                return;
+            }
+
             // Any failure during recovery re-opens the circuit immediately.
             if (_circuitState == CircuitState.HalfOpen || _circuitState == CircuitState.Warming)
             {
@@ -1458,7 +1518,6 @@ namespace Acczite20.Services
             if (_syncMonitor != null) _syncMonitor.TallyHealth = GetHealthState();
         }
 
-        /// <summary>Classifies an exception and records the appropriate failure weight.</summary>
         /// <summary>
         /// The request's name for the log: the collection ID or report name in the envelope.
         /// </summary>
@@ -1489,8 +1548,23 @@ namespace Acczite20.Services
             return string.Join(" → ", parts);
         }
 
-        private void RecordException(Exception ex, string? label = null, TimeSpan? elapsed = null, TimeSpan? timeout = null)
+        /// <summary>
+        /// Classifies an exception, records the matching failure weight and logs the cause.
+        /// <paramref name="endpoint"/> is the address the request went to: when the configured
+        /// address has changed since, the failure is logged but not counted.
+        /// </summary>
+        private void RecordException(Exception ex, string? label = null, TimeSpan? elapsed = null, TimeSpan? timeout = null, string? endpoint = null)
         {
+            var where = label == null ? "" : $" on {label}";
+            var after = elapsed == null ? "" : $" after {elapsed.Value.TotalSeconds:N1} s";
+            if (!IsCurrentEndpoint(endpoint))
+            {
+                _syncMonitor?.AddLog(
+                    $"Tally error{where}{after} at the previous address {endpoint} (not counted; Tally is now {ConfiguredEndpoint()}): {ExplainException(ex, timeout)}",
+                    "WARNING", "TALLY");
+                return;
+            }
+
             // HttpClient wraps the socket error, so look inside it.
             var se = ex as System.Net.Sockets.SocketException
                      ?? ex.InnerException as System.Net.Sockets.SocketException
@@ -1515,8 +1589,6 @@ namespace Acczite20.Services
             {
                 RecordFailureWeighted(1);
             }
-            var where = label == null ? "" : $" on {label}";
-            var after = elapsed == null ? "" : $" after {elapsed.Value.TotalSeconds:N1} s";
             _syncMonitor?.AddLog($"Tally error{where}{after}: {ExplainException(ex, timeout)}", "ERROR", "TALLY");
         }
 
@@ -1616,6 +1688,7 @@ namespace Acczite20.Services
 
         public async Task<string?> SendEnvelopeAsync(string envelope)
         {
+            FollowConfiguredEndpoint();
             if (IsCircuitOpen())
             {
                 _syncMonitor?.AddLog(
@@ -1633,6 +1706,7 @@ namespace Acczite20.Services
                 _syncMonitor?.AddLog("Waiting for Tally Gate (sync)...", "DEBUG", "TALLY");
             }
             await _tallyGate.WaitAsync();
+            string? endpoint = null; // where the request went, set just before it is sent
             try
             {
                 var gap = (DateTime.UtcNow - _lastRequestCompletedAt).TotalMilliseconds;
@@ -1640,22 +1714,23 @@ namespace Acczite20.Services
                 if (gap < delay) await Task.Delay((int)(delay - gap));
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
+                endpoint = ConfiguredEndpoint();
                 using var request = NewTallyRequest(envelope);
                 using var timeout = new CancellationTokenSource(RequestTimeout(export: false));
                 var response = await _httpClient.SendAsync(request, timeout.Token);
                 sw.Stop();
                 _lastRequestCompletedAt = DateTime.UtcNow;
 
-                if (!response.IsSuccessStatusCode) { RecordFailureWeighted(1); return null; }
+                if (!response.IsSuccessStatusCode) { RecordFailureWeighted(1, endpoint); return null; }
 
                 var rawXml = await response.Content.ReadAsStringAsync();
-                RecordResponseTime(sw.Elapsed); // pre-throttle on slowness
-                RecordSuccess();
+                if (IsCurrentEndpoint(endpoint)) RecordResponseTime(sw.Elapsed); // pre-throttle on slowness
+                RecordSuccess(endpoint);
                 return SanitizeXml(rawXml);
             }
             catch (Exception ex)
             {
-                RecordException(ex, RequestLabel(envelope), timeout: RequestTimeout(export: false));
+                RecordException(ex, RequestLabel(envelope), timeout: RequestTimeout(export: false), endpoint: endpoint);
                 return null;
             }
             finally
@@ -1669,6 +1744,7 @@ namespace Acczite20.Services
         /// </summary>
         private async Task<string?> SendExportEnvelopeAsync(string envelope)
         {
+            FollowConfiguredEndpoint();
             if (IsCircuitOpen())
             {
                 _syncMonitor?.AddLog(
@@ -1682,6 +1758,7 @@ namespace Acczite20.Services
             if (envelope.Length < 5000) TryWriteDebugFile("tally_request.xml", envelope);
 
             await _tallyGate.WaitAsync();
+            string? endpoint = null; // where the request went, set just before it is sent
             try
             {
                 var gap   = (DateTime.UtcNow - _lastRequestCompletedAt).TotalMilliseconds;
@@ -1689,22 +1766,23 @@ namespace Acczite20.Services
                 if (gap < delay) await Task.Delay((int)(delay - gap));
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
+                endpoint = ConfiguredEndpoint();
                 using var request = NewTallyRequest(envelope);
                 using var timeout = new CancellationTokenSource(RequestTimeout(export: true));
                 var response = await _exportHttpClient.SendAsync(request, timeout.Token);
                 sw.Stop();
                 _lastRequestCompletedAt = DateTime.UtcNow;
 
-                if (!response.IsSuccessStatusCode) { RecordFailureWeighted(1); return null; }
+                if (!response.IsSuccessStatusCode) { RecordFailureWeighted(1, endpoint); return null; }
 
                 var rawXml = await response.Content.ReadAsStringAsync();
-                RecordResponseTime(sw.Elapsed);
-                RecordSuccess();
+                if (IsCurrentEndpoint(endpoint)) RecordResponseTime(sw.Elapsed);
+                RecordSuccess(endpoint);
                 return SanitizeXml(rawXml);
             }
             catch (Exception ex)
             {
-                RecordException(ex, RequestLabel(envelope), timeout: RequestTimeout(export: true));
+                RecordException(ex, RequestLabel(envelope), timeout: RequestTimeout(export: true), endpoint: endpoint);
                 return null;
             }
             finally

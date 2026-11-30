@@ -39,16 +39,22 @@ public sealed class ConfigEndpoints : IEndpointModule
         app.MapPut("/config/database", (DbConfigInput body, ConfigStore store) =>
         {
             var cfg = Merge(body, store.LoadDb());
-            var invalid = cfg.Validate();
+            var invalid = MongoNameConflict(cfg) ?? cfg.Validate();
             if (invalid is not null)
                 return Results.Json(new { error = invalid }, EngineJson.Options, statusCode: 400);
 
             var persisted = store.SaveDb(cfg);
-            return Results.Json(new { ok = true, persisted }, EngineJson.Options);
+            return Results.Json(new { ok = true, persisted, database = cfg.ResolveDatabaseName() }, EngineJson.Options);
         });
 
         app.MapPost("/config/database/test", async (DbConfigInput body, ConfigStore store, CancellationToken ct) =>
-            await DbProbe.RunAsync(Merge(body, store.LoadDb()), ct));
+        {
+            var cfg = Merge(body, store.LoadDb());
+            var conflict = MongoNameConflict(cfg);
+            return conflict is null
+                ? await DbProbe.RunAsync(cfg, ct)
+                : new DbProbeResult(false, cfg.CanonicalType, null, new List<string>(), conflict);
+        });
 
         // Tables / collections of the saved connection (the right-hand list on the sync screen).
         app.MapGet("/config/database/tables", async (ConfigStore store, CancellationToken ct) =>
@@ -92,6 +98,14 @@ public sealed class ConfigEndpoints : IEndpointModule
             return Results.Json(store.LoadTally(), EngineJson.Options);
         });
     }
+
+    /// <summary>
+    /// For MongoDB the database comes from the connection URI (what both database screens do).
+    /// A separate name that is missing from the URI, or differs from it, is refused rather than
+    /// silently ignored, so data never goes to a database the caller did not ask for.
+    /// </summary>
+    private static string? MongoNameConflict(DatabaseSettings cfg) =>
+        cfg.IsMongo ? MongoDatabaseName.ConflictWithSeparateName(cfg.MongoUri, cfg.Database) : null;
 
     private static DatabaseSettings Merge(DbConfigInput body, DatabaseSettings? saved)
     {
