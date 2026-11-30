@@ -136,7 +136,8 @@ class Handler(BaseHTTPRequestHandler):
 
         device = self.headers.get("X-Acczite-Device-Id", "")
         now = int(time.time())
-        days_left = 10 if m == "expiring" else 100
+        # An expired licence ended in the past; an expiring one is inside the 15-day renewal window.
+        days_left = 10 if m == "expiring" else -5 if m == "expired" else 100
         status = m if m in ("expired", "revoked", "none", "device_limit") else "active"
         payload = {
             "iss": "acczite-licensing", "aud": "acczite-tally-connector", "sub": ORG,
