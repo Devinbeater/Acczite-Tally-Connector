@@ -7,6 +7,7 @@ import { useSync } from '../lib/sync'
 import { fmt } from '../lib/format'
 import { SYNC_PERIODS, periodStart, startSync, type SyncPeriod } from '../lib/quickSync'
 import { Button, Card, Loading, Notice, useDialogs } from '../components/ui'
+import { SyncBlockedNotice, useLicenceRefusal, useSyncBlocked } from '../components/LicenceGate'
 
 interface TallyCollections {
   connected: boolean
@@ -58,6 +59,8 @@ export default function TallySyncPage() {
   const [direction, setDirection] = useState(session?.syncDirection ?? 0)
   const [period, setPeriod] = useState<SyncPeriod>('changes')
   const [quickStarting, setQuickStarting] = useState(false)
+  const blocked = useSyncBlocked()
+  const explainRefusal = useLicenceRefusal()
 
   // One click: every collection Tally reports, for the chosen period. Progress is on the run screen.
   const syncEverything = async (): Promise<void> => {
@@ -66,12 +69,7 @@ export default function TallySyncPage() {
       await startSync({ from: periodStart(period, ''), collections: [] })
       navigate('/sync/run')
     } catch (e) {
-      if ((e as { status?: number }).status === 402) {
-        const renew = await dialogs.confirm('Licence expired', errorMessage(e), { yes: 'Renew licence', no: 'Close' })
-        if (renew) navigate('/subscription')
-      } else {
-        await dialogs.alert('Could not start', errorMessage(e), 'warn')
-      }
+      if (!(await explainRefusal(e))) await dialogs.alert('Could not start', errorMessage(e), 'warn')
     } finally {
       setQuickStarting(false)
     }
@@ -173,6 +171,7 @@ export default function TallySyncPage() {
 
   return (
     <div className="page fill">
+      <SyncBlockedNotice />
       <Card>
         <div className="row wrap between">
           <div className="grow" style={{ minWidth: 260 }}>
@@ -183,7 +182,7 @@ export default function TallySyncPage() {
             <select className="select" style={{ width: 240 }} aria-label="Period to sync" value={period} onChange={(e) => setPeriod(e.target.value as SyncPeriod)} disabled={quickStarting}>
               {SYNC_PERIODS.filter((p) => p.id !== 'custom').map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
             </select>
-            <Button variant="primary" busy={quickStarting} disabled={tallyLoading || !tally?.connected || syncRunning} onClick={() => void syncEverything()}>
+            <Button variant="primary" busy={quickStarting} disabled={tallyLoading || !tally?.connected || syncRunning || blocked} onClick={() => void syncEverything()}>
               <Zap />{syncRunning ? 'Sync running…' : 'Sync everything now'}
             </Button>
           </div>

@@ -4,7 +4,9 @@
 export class EngineError extends Error {
   constructor(
     message: string,
-    readonly status: number
+    readonly status: number,
+    /** The engine's JSON error body, e.g. { error, licenceExpired, licenceStatus } on a 402. */
+    readonly body: unknown = null
   ) {
     super(message)
     this.name = 'EngineError'
@@ -17,7 +19,7 @@ async function call<T>(method: Method, path: string, body?: unknown): Promise<T>
   const response = await window.acczite.request(method, path, body)
   if (!response.ok) {
     const data = response.data as { error?: string } | null
-    throw new EngineError(data?.error ?? `The request failed (${response.status}).`, response.status)
+    throw new EngineError(data?.error ?? `The request failed (${response.status}).`, response.status, response.data)
   }
   return response.data as T
 }

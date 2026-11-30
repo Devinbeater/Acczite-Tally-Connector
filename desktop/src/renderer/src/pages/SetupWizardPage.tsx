@@ -8,6 +8,7 @@ import { fmt, toInputDate } from '../lib/format'
 import { prefs } from '../lib/prefs'
 import { SYNC_PERIODS, periodStart, startSync, type SyncPeriod } from '../lib/quickSync'
 import { useGuide } from '../components/Tour'
+import { SyncBlockedNotice, useLicenceRefusal, useSyncBlocked } from '../components/LicenceGate'
 import { Button, Card, Field, Loading, Notice, Progress, Stat } from '../components/ui'
 import DatabaseConnectionPage from './DatabaseConnectionPage'
 
@@ -448,7 +449,8 @@ function SyncStep({ plan, onBack }: { plan: Plan; onBack: () => void }) {
   const { state, lastResult, acknowledgeResult } = useSync()
   const [starting, setStarting] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [licenceExpired, setLicenceExpired] = useState(false)
+  const blocked = useSyncBlocked()
+  const explainRefusal = useLicenceRefusal()
   const [result, setResult] = useState<SyncResult | null>(null)
 
   // The result is taken here so the other sync screens do not announce it a second time.
@@ -470,8 +472,8 @@ function SyncStep({ plan, onBack }: { plan: Plan; onBack: () => void }) {
       await api.put('/sync/continuous', { enabled: plan.background })
       await startSync({ from, to, collections: plan.everything ? [] : plan.collections })
     } catch (e) {
-      setError(errorMessage(e))
-      setLicenceExpired((e as { status?: number }).status === 402)
+      // A licence refusal gets its own dialog; the notice above the buttons already explains it.
+      if (!(await explainRefusal(e))) setError(errorMessage(e))
     } finally {
       setStarting(false)
     }
@@ -495,8 +497,10 @@ function SyncStep({ plan, onBack }: { plan: Plan; onBack: () => void }) {
           <Stat label="To" value={fmt.date(`${to}T00:00:00`)} />
         </div>
 
+        <SyncBlockedNotice />
+
         {error && (
-          <Notice tone="danger" action={licenceExpired ? <Button size="small" onClick={() => navigate('/subscription')}>Renew licence</Button> : undefined}>
+          <Notice tone="danger">
             {error}
           </Notice>
         )}
@@ -542,7 +546,7 @@ function SyncStep({ plan, onBack }: { plan: Plan; onBack: () => void }) {
             ) : (
               <>
                 {!syncing && <Button variant="ghost" onClick={() => finish(false)}>Skip for now</Button>}
-                <Button variant="primary" busy={starting} disabled={syncing} onClick={() => void start()}>
+                <Button variant="primary" busy={starting} disabled={syncing || blocked} onClick={() => void start()}>
                   <Play />{syncing ? 'Sync running…' : result ? 'Try again' : 'Start sync'}
                 </Button>
               </>

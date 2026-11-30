@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useRef } from 'react'
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { CircleHelp, LogOut, Search, TriangleAlert } from 'lucide-react'
 import logo from '../logo.jpg'
@@ -8,7 +8,7 @@ import { useSync } from '../lib/sync'
 import { api, errorMessage } from '../lib/api'
 import { fmt } from '../lib/format'
 import { prefs } from '../lib/prefs'
-import { daysLeftText, useLicense } from '../lib/license'
+import { describeLicence, useLicense } from '../lib/license'
 import { GuideProvider, useGuide, type TourStep } from './Tour'
 import { Button, Empty, Loading, Progress, useDialogs } from './ui'
 
@@ -37,7 +37,7 @@ export function Shell() {
 
 function ShellFrame() {
   const { startTour } = useGuide()
-  const { license } = useLicense()
+  const { license, loading: licenceLoading, refresh: refreshLicence } = useLicense()
   const { session, role, logout, refresh } = useSession()
   const { state } = useSync()
   const dialogs = useDialogs()
@@ -47,20 +47,27 @@ function ShellFrame() {
   const allowed = (route: RouteDef): boolean => route.roles.includes(role)
   const current = routeFor(location.pathname)
 
-  // An expired licence lands on the subscription screen, as in the WPF app.
+  // When the engine stops allowing syncs, the user lands on the Subscription screen once,
+  // as in the WPF app. Only on a change into "blocked", not on every update while blocked.
+  const message = describeLicence(license)
+  const blocked = license !== null && !license.syncAllowed
+  const wasBlocked = useRef(false)
   useEffect(() => {
-    if (session?.isTrialExpired) {
+    // On the Subscription screen itself the page already says it (and Check again has its own dialog).
+    if (blocked && !wasBlocked.current && message && location.pathname !== '/subscription') {
       navigate('/subscription', { replace: true })
-      void dialogs.alert('Licence expired', 'Your licence has expired. Your synced data stays readable. Pay for your next package on this screen to start syncing again.', 'warn')
+      void dialogs.alert(message.title, message.text, 'danger')
     }
+    wasBlocked.current = blocked
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session?.isTrialExpired])
+  }, [blocked])
 
   // First run: an admin with nothing connected starts in the setup guide; everyone else gets the tour once.
   const greeted = useRef(false)
   const tourTimer = useRef<number | null>(null)
   useEffect(() => {
-    if (greeted.current || !session || session.isTrialExpired) return
+    // Wait for the licence decision: a blocked account goes to Subscription, not the setup guide.
+    if (greeted.current || !session || licenceLoading || blocked) return
     greeted.current = true
     const needsSetup = role === 'admin' && (!session.hasDatabaseConfig || !session.hasTallyConfig)
     if (needsSetup && prefs.get('setup.done') !== '1') {
@@ -73,7 +80,7 @@ function ShellFrame() {
       // effect; the timer must survive that, so it is only cleared when the shell goes away.
       tourTimer.current = window.setTimeout(startTour, 600)
     }
-  }, [session, role, navigate, startTour])
+  }, [session, role, navigate, startTour, licenceLoading, blocked])
 
   useEffect(() => () => {
     if (tourTimer.current !== null) window.clearTimeout(tourTimer.current)
@@ -102,13 +109,21 @@ function ShellFrame() {
     await logout().catch(async (e: unknown) => dialogs.alert('Logout failed', errorMessage(e), 'danger'))
   }
 
-  // Shown on every screen from 15 days before expiry, and after it.
-  const when = daysLeftText(license)
-  const banner = license?.status === 'expired' || session?.isTrialExpired
-    ? { tone: 'danger', action: 'Renew now', text: 'Your licence has expired. Your synced data stays readable, but new syncs are stopped until you renew.' }
-    : license?.status === 'expiring'
-      ? { tone: 'warn', action: 'Renew', text: `Your licence is about to expire${when ? ` (${when})` : ''}. Renew now to keep syncing without a break.` }
-      : null
+  // Shown on every screen whenever the licence is anything but active; wording from describeLicence.
+  const banner = message
+  const [checkingLicence, setCheckingLicence] = useState(false)
+  const bannerAction = async (): Promise<void> => {
+    if (banner?.action !== 'Check again') {
+      navigate('/subscription')
+      return
+    }
+    setCheckingLicence(true)
+    const next = await refreshLicence()
+    setCheckingLicence(false)
+    if (next?.lastCheckSucceeded === false) {
+      await dialogs.alert('Acczite server not reached', 'The licence could not be checked just now. Check the internet connection and try again.', 'warn')
+    }
+  }
 
   const initials = (session?.username ?? '?').split(/[\s@._-]+/).filter(Boolean).slice(0, 2).map((p) => p[0]?.toUpperCase()).join('') || '?'
 
@@ -175,7 +190,9 @@ function ShellFrame() {
           <div className={`banner ${banner.tone}`} role={banner.tone === 'danger' ? 'alert' : 'status'}>
             <TriangleAlert />
             <span className="grow">{banner.text}</span>
-            {location.pathname !== '/subscription' && <Button size="small" onClick={() => navigate('/subscription')}>{banner.action}</Button>}
+            {(location.pathname !== '/subscription' || banner.action === 'Check again') && (
+              <Button size="small" busy={checkingLicence} onClick={() => void bannerAction()}>{banner.action}</Button>
+            )}
           </div>
         )}
 
