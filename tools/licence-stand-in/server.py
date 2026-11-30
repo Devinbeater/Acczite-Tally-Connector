@@ -95,10 +95,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def read_body(self):
+        # .NET's HttpClient sends JSON bodies with chunked transfer encoding and no Content-Length.
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            body = b""
+            while True:
+                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                if size == 0:
+                    self.rfile.readline()
+                    return body
+                body += self.rfile.read(size)
+                self.rfile.readline()
+        return self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+
     def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
         try:
-            data = json.loads(self.rfile.read(length) or b"{}")
+            data = json.loads(self.read_body() or b"{}")
         except ValueError:
             data = {}
         if self.path != "/api/user/signin":
