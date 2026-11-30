@@ -152,18 +152,34 @@ namespace Acczite20.Services.Sync
             parent.Elements().Where(e => names.Any(n => e.Name.LocalName.Equals(n, StringComparison.OrdinalIgnoreCase)));
 
         /// <summary>Parses a Tally response leniently (Tally emits &#4; and other invalid characters).</summary>
-        public static XDocument? LoadXml(string? xml)
+        public static XDocument? LoadXml(string? xml) => LoadXml(xml, out _);
+
+        /// <summary>
+        /// Parses a Tally response leniently. Raw control characters, which real Tally writes and
+        /// XML forbids, are removed first (<see cref="TallyXmlText"/>); character references such as
+        /// "&amp;#4;" are allowed by CheckCharacters = false. On failure returns null and sets
+        /// <paramref name="error"/> to the reason, with line, position and a short excerpt.
+        /// </summary>
+        public static XDocument? LoadXml(string? xml, out string? error)
         {
-            if (string.IsNullOrWhiteSpace(xml)) return null;
+            error = null;
+            if (string.IsNullOrWhiteSpace(xml))
+            {
+                error = "the reply was empty";
+                return null;
+            }
+
+            var clean = TallyXmlText.Clean(xml);
             try
             {
                 var settings = new XmlReaderSettings { CheckCharacters = false, DtdProcessing = DtdProcessing.Ignore };
-                using var sr = new System.IO.StringReader(xml);
+                using var sr = new System.IO.StringReader(clean);
                 using var reader = XmlReader.Create(sr, settings);
                 return XDocument.Load(reader);
             }
-            catch
+            catch (Exception ex)
             {
+                error = TallyXmlText.Describe(ex, clean);
                 return null;
             }
         }

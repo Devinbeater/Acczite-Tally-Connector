@@ -330,7 +330,9 @@ namespace Acczite20.Services
 </ENVELOPE>";
             var result = new List<TallyCompanyInfo>();
             var response = await SendEnvelopeAsync(envelope);
-            var doc = TallyValue.LoadXml(response);
+            var doc = TallyValue.LoadXml(response, out var parseError);
+            if (doc == null && !string.IsNullOrEmpty(response))
+                _syncMonitor?.AddLog($"Could not read Tally's company list: {parseError}", "ERROR", "TALLY");
             if (doc == null || TallyValue.LineError(doc) != null) return result;
 
             foreach (var comp in doc.Descendants().Where(e => e.Name.LocalName.Equals("COMPANY", StringComparison.OrdinalIgnoreCase)))
@@ -730,7 +732,10 @@ namespace Acczite20.Services
                 if (lease == null) return null;
 
                 using var reader = new System.IO.StreamReader(lease.Stream);
-                return await reader.ReadToEndAsync();
+                var clean = TallyXmlText.Clean(await reader.ReadToEndAsync(), out var removed);
+                if (removed > 0)
+                    _syncMonitor?.AddLog($"Removed {removed:N0} control characters that XML does not allow from Tally's reply for {collectionOrReport}.", "DEBUG", "TALLY");
+                return clean;
             }
             catch (Exception ex)
             {
@@ -1575,38 +1580,8 @@ namespace Acczite20.Services
             }
         }
 
-        private static string SanitizeXml(string? xml)
-        {
-            if (string.IsNullOrEmpty(xml)) return string.Empty;
-            
-            // Fast scan for illegal characters
-            bool hasBadChar = false;
-            foreach (char c in xml)
-            {
-                if (!((c >= 0x20 && c <= 0xD7FF) || 
-                      c == 0x09 || c == 0x0A || c == 0x0D || 
-                      (c >= 0xE000 && c <= 0xFFFD)))
-                {
-                    hasBadChar = true;
-                    break;
-                }
-            }
-
-            if (!hasBadChar) return xml;
-
-            // Efficient StringBuilder sanitization for large strings
-            var sb = new StringBuilder(xml.Length);
-            foreach (char c in xml)
-            {
-                if ((c >= 0x20 && c <= 0xD7FF) || 
-                    c == 0x09 || c == 0x0A || c == 0x0D || 
-                    (c >= 0xE000 && c <= 0xFFFD))
-                {
-                    sb.Append(c);
-                }
-            }
-            return sb.ToString();
-        }
+        // Same rules as every other Tally reply; keeps valid surrogate pairs, which the old copy dropped.
+        private static string SanitizeXml(string? xml) => TallyXmlText.Clean(xml);
 
         private string GetStaticVariablesXml(string? fromDate = null, string? toDate = null, string? idList = null, bool includeExplode = false)
         {
@@ -1742,8 +1717,10 @@ namespace Acczite20.Services
             if (xml == null)
                 throw new TallyRequestException($"Tally did not return {collectionId}.");
 
-            var doc = TallyValue.LoadXml(xml)
-                      ?? throw new TallyRequestException($"Tally returned unreadable XML for {collectionId}.");
+            // The caller logs the exception, so the reason (parser message, line, position and a
+            // short excerpt) travels in it rather than being logged twice.
+            var doc = TallyValue.LoadXml(xml, out var parseError)
+                      ?? throw new TallyRequestException($"Tally returned unreadable XML for {collectionId} ({xml.Length:N0} characters): {parseError}");
             var lineError = TallyValue.LineError(doc);
             if (lineError != null)
                 throw new TallyRequestException($"Tally refused {collectionId}: {lineError}");
