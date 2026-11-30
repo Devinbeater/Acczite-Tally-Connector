@@ -91,7 +91,8 @@ function TourOverlay({ step, index, count, onBack, onNext, onClose }: {
     }
 
     const el = step.target ? document.querySelector<HTMLElement>(`[data-tour="${step.target}"]`) : null
-    el?.scrollIntoView({ block: 'nearest' })
+    // Centred, so the highlight's padding never falls off the edge of a short window.
+    el?.scrollIntoView({ block: 'center' })
     measure()
     window.addEventListener('resize', measure)
     return () => window.removeEventListener('resize', measure)

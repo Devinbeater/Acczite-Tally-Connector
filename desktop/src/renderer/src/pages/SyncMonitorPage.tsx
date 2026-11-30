@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
 import { Pause, Play, RefreshCw } from 'lucide-react'
-import { api, EngineError, errorMessage } from '../lib/api'
+import { api, errorMessage } from '../lib/api'
 import { useSync } from '../lib/sync'
 import { useAsync } from '../lib/useAsync'
 import { fmt } from '../lib/format'
 import { Badge, Button, Card, Empty, Field, LoadError, Loading, Notice, Progress, useDialogs } from '../components/ui'
 import { LogView } from './SyncRunPage'
+import { SyncBlockedNotice, useLicenceRefusal, useSyncBlocked } from '../components/LicenceGate'
 
 type TallyStatus = 'RunningWithCompany' | 'RunningNoCompany' | 'NotRunning' | 'Error'
 
@@ -61,7 +61,8 @@ function shortDateTime(value: string | null): string {
 
 export default function SyncMonitorPage() {
   const dialogs = useDialogs()
-  const navigate = useNavigate()
+  const blocked = useSyncBlocked()
+  const explainRefusal = useLicenceRefusal()
   const { state, logs, lastResult, acknowledgeResult } = useSync()
 
   const [mode, setMode] = useState<Mode>('Auto')
@@ -103,13 +104,8 @@ export default function SyncMonitorPage() {
     try {
       await api.post('/monitoring/sync-start', { syncMode: mode, batchSize, interBatchDelayMs: delayMs })
     } catch (e) {
-      // 402: the licence has expired. Say so plainly and offer the way to fix it.
-      if (e instanceof EngineError && e.status === 402) {
-        const renew = await dialogs.confirm('Licence expired', e.message, { yes: 'Open Subscription', no: 'Close' })
-        if (renew) navigate('/subscription')
-      } else {
-        await dialogs.alert('Could not start the sync', errorMessage(e), 'warn')
-      }
+      // 402: refused by the licence. Say so plainly and offer the way to fix it.
+      if (!(await explainRefusal(e))) await dialogs.alert('Could not start the sync', errorMessage(e), 'warn')
     } finally {
       setStarting(false)
     }
@@ -139,6 +135,7 @@ export default function SyncMonitorPage() {
 
   return (
     <div className="page">
+      <SyncBlockedNotice />
       <div className="row wrap between">
         <div>
           <h1>Sync Health Monitor</h1>
@@ -310,7 +307,7 @@ export default function SyncMonitorPage() {
         <Button disabled={!syncing} onClick={() => void pauseOrResume()}>
           {state?.isPaused ? <><Play />Resume</> : <><Pause />Pause</>}
         </Button>
-        <Button variant="primary" busy={starting} disabled={syncing} onClick={() => void start()} style={{ minWidth: 200 }}>
+        <Button variant="primary" busy={starting} disabled={syncing || blocked} onClick={() => void start()} style={{ minWidth: 200 }}>
           {syncing ? 'Syncing…' : 'Start sync'}
         </Button>
       </div>

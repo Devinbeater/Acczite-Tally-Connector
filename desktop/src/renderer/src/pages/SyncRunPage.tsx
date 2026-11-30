@@ -5,6 +5,7 @@ import { api, errorMessage } from '../lib/api'
 import { useSync, type SyncLog } from '../lib/sync'
 import { fmt, toInputDate } from '../lib/format'
 import { Badge, Button, Card, Field, Modal, Notice, Progress, Stat, useDialogs } from '../components/ui'
+import { SyncBlockedNotice, useLicenceRefusal, useSyncBlocked } from '../components/LicenceGate'
 import type { SyncRunSelection } from './TallySyncPage'
 
 const MODES = ['Auto', 'Delta', 'Full'] as const
@@ -21,6 +22,8 @@ export default function SyncRunPage() {
   const [mode, setMode] = useState<(typeof MODES)[number]>('Auto')
   const [starting, setStarting] = useState(false)
   const [showLogs, setShowLogs] = useState(false)
+  const blocked = useSyncBlocked()
+  const explainRefusal = useLicenceRefusal()
 
   // Report the outcome of a manual sync once, wherever it finishes.
   useEffect(() => {
@@ -63,7 +66,7 @@ export default function SyncRunPage() {
         collections: selection.collections
       })
     } catch (e) {
-      await dialogs.alert('Could not start', errorMessage(e), 'warn')
+      if (!(await explainRefusal(e))) await dialogs.alert('Could not start', errorMessage(e), 'warn')
     } finally {
       setStarting(false)
     }
@@ -81,7 +84,7 @@ export default function SyncRunPage() {
     try {
       await api.put('/sync/continuous', { enabled })
     } catch (e) {
-      await dialogs.alert('Could not change continuous sync', errorMessage(e), 'danger')
+      if (!(await explainRefusal(e))) await dialogs.alert('Could not change continuous sync', errorMessage(e), 'danger')
     }
   }
 
@@ -91,6 +94,7 @@ export default function SyncRunPage() {
 
   return (
     <div className="page">
+      <SyncBlockedNotice />
       {status === 'Failed' && state?.failureReason && (
         <Notice tone="danger"><strong>Last sync failed.</strong> {state.failureReason}</Notice>
       )}
@@ -118,7 +122,7 @@ export default function SyncRunPage() {
             </Field>
 
             <label className="switch">
-              <input type="checkbox" checked={state?.isContinuous ?? false} onChange={(e) => void setContinuous(e.target.checked)} />
+              <input type="checkbox" checked={state?.isContinuous ?? false} disabled={blocked && !state?.isContinuous} onChange={(e) => void setContinuous(e.target.checked)} />
               Continuous background sync
             </label>
 
@@ -134,7 +138,7 @@ export default function SyncRunPage() {
             </div>
 
             <div className="row wrap">
-              <Button variant="primary" busy={starting} disabled={syncing} onClick={() => void start()}>
+              <Button variant="primary" busy={starting} disabled={syncing || blocked} onClick={() => void start()}>
                 <Play />{syncing ? 'Sync running…' : 'Start sync'}
               </Button>
               {syncing && (

@@ -5,7 +5,6 @@ export interface Session {
   isAuthenticated: boolean
   username: string | null
   authority: string | null
-  isTrialExpired: boolean
   organizationId: string | null
   organizationName: string | null
   permissions: { sectionKey: string; actions: string[] }[]
