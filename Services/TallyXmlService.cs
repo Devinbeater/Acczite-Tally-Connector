@@ -91,6 +91,12 @@ namespace Acczite20.Services
         private static readonly System.Threading.SemaphoreSlim _tallyGate = new(1, 1);
         private static DateTime _lastRequestCompletedAt = DateTime.MinValue;
 
+        // Whether the Tally at _editionUrl runs in Educational mode (see TallyDates). Checked at
+        // most every 10 minutes, before requests that carry a date range.
+        private static string? _editionUrl;
+        private static bool _editionEducational;
+        private static DateTime _editionCheckedAt = DateTime.MinValue;
+
         // Exponential backoff: delay = BaseDelayMs × 2^failures, capped at MaxDelayMs.
         // This slows the system geometrically as errors accumulate, before the circuit opens.
         //   0 failures → 1500ms
@@ -641,6 +647,64 @@ namespace Acczite20.Services
             catch { return 0; }
         }
 
+        /// <summary>
+        /// True when the Tally at the configured address runs in Educational mode, which accepts
+        /// only the 1st, 2nd and 31st of a month as dates. Asked of Tally itself
+        /// ($$LicenseInfo:IsEducationalMode) and remembered for 10 minutes. When Tally does not
+        /// answer, the last known answer for that address is used (false if there is none).
+        /// </summary>
+        public async Task<bool> IsEducationalModeAsync()
+        {
+            var url = TallyUrl;
+            if (_editionUrl == url && DateTime.UtcNow - _editionCheckedAt < TimeSpan.FromMinutes(10))
+                return _editionEducational;
+
+            const string envelope = @"
+<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>AccziteEdition</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION NAME=""AccziteEdition"" ISMODIFY=""No"">
+            <TYPE>Company</TYPE>
+            <NATIVEMETHOD>Name</NATIVEMETHOD>
+            <COMPUTE>AccziteIsEducational : $$LicenseInfo:IsEducationalMode</COMPUTE>
+          </COLLECTION>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>";
+
+            var doc = TallyValue.LoadXml(await SendEnvelopeAsync(envelope), out _);
+            var value = doc?.Descendants()
+                .FirstOrDefault(e => e.Name.LocalName.Equals("ACCZITEISEDUCATIONAL", StringComparison.OrdinalIgnoreCase))
+                ?.Value?.Trim();
+            var known = _editionUrl == url && _editionEducational;
+            if (string.IsNullOrEmpty(value)) return known; // no answer: keep what we knew, check again next time
+
+            var educational = value.Equals("Yes", StringComparison.OrdinalIgnoreCase);
+            if (educational && !known)
+                _syncMonitor?.AddLog(
+                    "Tally is running in Educational mode, which accepts only the 1st, 2nd and 31st of a month as dates. " +
+                    "Date ranges sent to it are widened to those days: a few extra vouchers may be read, none are missed.",
+                    "WARNING", "TALLY");
+
+            _editionUrl = url;
+            _editionEducational = educational;
+            _editionCheckedAt = DateTime.UtcNow;
+            return educational;
+        }
+
         /// <summary>Collection names shown on the sync screen that can be counted, and their Tally object type.</summary>
         private static readonly Dictionary<string, string> CountableTypes = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -824,6 +888,7 @@ namespace Acczite20.Services
               $$Contains:("",""+##AccziteIdList+"",""):("",""+$$String:$MASTERID+"","")
             </SYSTEM>";
 
+                if (sendDates) await IsEducationalModeAsync(); // decides how GetStaticVariablesXml writes the range
                 var varsXml = sendDates ? GetStaticVariablesXml(from, to, idList) : GetStaticVariablesXml(null, null, idList);
                 if (variables != null)
                 {
@@ -856,6 +921,7 @@ namespace Acczite20.Services
             }
             else
             {
+                await IsEducationalModeAsync(); // reports always carry a range
                 envelope = $@"
 <ENVELOPE>
   <HEADER><TALLYREQUEST>Export Data</TALLYREQUEST></HEADER>
@@ -933,6 +999,7 @@ namespace Acczite20.Services
 
             var from = query.From.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
             var to = query.To.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
+            await IsEducationalModeAsync(); // decides how GetStaticVariablesXml writes the range
 
             var envelope = $@"
 <ENVELOPE>
@@ -1658,9 +1725,15 @@ namespace Acczite20.Services
                 ? $"<SVCURRENTCOMPANY>{System.Security.SecurityElement.Escape(company)}</SVCURRENTCOMPANY>" 
                 : "";
             
+            // TYPE="Date" is required: without it Tally does not read the value as a date, and a
+            // filter such as ($Date >= ##SVFROMDATE) matched every voucher, so each sync window
+            // downloaded the whole company again. In Educational mode the range is widened to the
+            // days Tally accepts (see TallyDates).
+            var educational = _editionUrl == TallyUrl && _editionEducational;
+            var (from, to) = TallyDates.ForRequest(fromDate, toDate, educational);
             var dateVars = "";
-            if (!string.IsNullOrEmpty(fromDate)) dateVars += $"<SVFROMDATE>{fromDate}</SVFROMDATE>";
-            if (!string.IsNullOrEmpty(toDate)) dateVars += $"<SVTODATE>{toDate}</SVTODATE>";
+            if (!string.IsNullOrEmpty(from)) dateVars += $"<SVFROMDATE TYPE=\"Date\">{from}</SVFROMDATE>";
+            if (!string.IsNullOrEmpty(to)) dateVars += $"<SVTODATE TYPE=\"Date\">{to}</SVTODATE>";
 
             var explodeVar = includeExplode ? "<EXPLODEFLAG>Yes</EXPLODEFLAG>" : "";
             var idVars = string.IsNullOrEmpty(idList) ? "" : $"<AccziteIdList>{idList}</AccziteIdList>";

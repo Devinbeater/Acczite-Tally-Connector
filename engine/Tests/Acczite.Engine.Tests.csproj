@@ -15,6 +15,7 @@
     <Compile Include="..\Licensing\LicenceStatementVerifier.cs" Link="Licensing\LicenceStatementVerifier.cs" />
     <Compile Include="..\..\Services\Sync\TallyXmlText.cs" Link="Tally\TallyXmlText.cs" />
     <Compile Include="..\..\Services\Sync\TallyValue.cs" Link="Tally\TallyValue.cs" />
+    <Compile Include="..\..\Services\Sync\TallyDates.cs" Link="Tally\TallyDates.cs" />
   </ItemGroup>
 
   <ItemGroup>
