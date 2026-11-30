@@ -58,6 +58,7 @@ function ShellFrame() {
 
   // First run: an admin with nothing connected starts in the setup guide; everyone else gets the tour once.
   const greeted = useRef(false)
+  const tourTimer = useRef<number | null>(null)
   useEffect(() => {
     if (greeted.current || !session || session.isTrialExpired) return
     greeted.current = true
@@ -68,11 +69,15 @@ function ShellFrame() {
     }
     if (prefs.get('tour.seen') !== '1') {
       // Wait for the first screen to render so the tour has something to point at.
-      const timer = window.setTimeout(startTour, 600)
-      return () => window.clearTimeout(timer)
+      // The session object is replaced soon after login (licence check), which re-runs this
+      // effect; the timer must survive that, so it is only cleared when the shell goes away.
+      tourTimer.current = window.setTimeout(startTour, 600)
     }
-    return undefined
   }, [session, role, navigate, startTour])
+
+  useEffect(() => () => {
+    if (tourTimer.current !== null) window.clearTimeout(tourTimer.current)
+  }, [])
 
   // The sync screen needs a database and a Tally connection; the setup guide walks through both.
   const openSyncHub = async (): Promise<void> => {
