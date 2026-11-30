@@ -1,0 +1,36 @@
+appId: in.acczite.desktop
+productName: Acczite
+copyright: Copyright © Acczite
+
+directories:
+  buildResources: build
+  output: dist
+
+# Only the compiled app is packaged; sources and tooling stay out.
+files:
+  - out/**
+  - package.json
+
+# The headless .NET engine, published self-contained by `npm run engine:publish`.
+extraResources:
+  - from: ../engine/publish/win-x64
+    to: engine
+    filter:
+      - "**/*"
+      - "!**/*.pdb"
+
+asar: true
+
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+  icon: build/icon.ico
+
+nsis:
+  oneClick: false
+  # Per-user install: works without administrator rights, including on hosted Tally servers.
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  shortcutName: Acczite
