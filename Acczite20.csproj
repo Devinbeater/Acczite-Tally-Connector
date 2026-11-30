@@ -44,16 +44,21 @@
 		<PackageReference Include="ControlzEx" Version="4.1.0" />
 	</ItemGroup>
 
+	<!-- appsettings.json is a None item in this SDK, so "Content Update" never copied it.
+	     Database logins are not shipped: the user enters them in the app (stored per user in %APPDATA%\Acczite). -->
 	<ItemGroup>
-		<Content Update="appsettings.json">
+		<None Update="appsettings.json">
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-		</Content>
-		<Content Update="dbconfig.json">
-			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-		</Content>
-		<Content Update="tallyconfig.json">
-			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-		</Content>
+		</None>
+	</ItemGroup>
+
+	<!-- Headless engine and Electron desktop app live in their own projects. -->
+	<ItemGroup>
+		<Compile Remove="engine\**" />
+		<Compile Remove="desktop\**" />
+		<Page Remove="engine\**;desktop\**" />
+		<None Remove="engine\**;desktop\**" />
+		<EmbeddedResource Remove="engine\**;desktop\**" />
 	</ItemGroup>
 
 	<!-- Exclude legacy files -->

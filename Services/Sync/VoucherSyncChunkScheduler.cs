@@ -2,112 +2,75 @@ using System;
 
 namespace Acczite20.Services.Sync
 {
+    /// <summary>
+    /// Chooses how many days each voucher request covers. Tally's date filter works on whole
+    /// days (SVFROMDATE/SVTODATE are yyyyMMdd), so windows are whole days: 1 to 31.
+    /// Quiet periods grow the window; a window with too many vouchers is halved and retried.
+    /// </summary>
     public sealed class VoucherSyncChunkScheduler
     {
-        private TimeSpan _window;
+        public const int MinDays = 1;
+        public const int MaxDays = 31;
 
-        // ── Bounds ─────────────────────────────────────────────────────────────────
-        // MinWindow = 1 hour — 15 min caused oscillation on sparse datasets (e.g. 1 voucher/day):
-        //   the window would shrink past the point of diminishing returns, bouncing between
-        //   1-voucher chunks and re-growth indefinitely. 1 hour is the practical floor.
-        // MaxWindow = 30 days — critical for historical periods with zero data:
-        //   empty chunks grow to 30 days quickly, so scanning years of history
-        //   takes dozens of requests instead of thousands.
-        //   When the window reaches dense data it shrinks automatically via the overload check.
-        private readonly TimeSpan _minWindow = TimeSpan.FromHours(1);
-        private readonly TimeSpan _maxWindow = TimeSpan.FromDays(30);
+        private int _days;
+        private int _quietWindows;
+        private bool _safeMode;
 
-        // ── Layer 1: Coarse density guard ──────────────────────────────────────────
-        // If Pass 1 (headers only) returns more than this many vouchers, the window
-        // is too large. Shrink it before firing the heavy detail pass.
-        // 50 is conservative — even 50 × 20 ledger entries = 1000 rows, which Tally
-        // can handle easily per request.
-        private const int DefaultCoarseDensityLimit = 50;
-        private int _coarseDensityLimit;
-
-        // ── Layer 2: ID-batch size ─────────────────────────────────────────────────
-        // After Layer 1 passes, vouchers are sent to Tally in batches of this size.
-        // User-controlled via the BatchSize UI control.
-        private int _layer2BatchSize;
-
-        private bool _isSafeModeActive;
-        private int _stableChunksCount;
-
-        /// <param name="initialWindow">Starting window. Defaults to 1 hour (conservative).</param>
-        /// <param name="layer2BatchSize">Vouchers per ID-batch in Pass 2. Defaults to 25.</param>
-        /// <param name="coarseDensityLimit">Max vouchers per window before shrinking. Defaults to 50.</param>
-        public VoucherSyncChunkScheduler(
-            TimeSpan? initialWindow      = null,
-            int       layer2BatchSize    = 25,
-            int       coarseDensityLimit = DefaultCoarseDensityLimit)
+        /// <param name="initialDays">Days in the first window.</param>
+        /// <param name="linesBatchSize">Vouchers per ledger/stock request.</param>
+        /// <param name="densityLimit">Most vouchers one window may hold before it is halved.</param>
+        public VoucherSyncChunkScheduler(int initialDays = 7, int linesBatchSize = 50, int densityLimit = 2000)
         {
-            _window             = initialWindow ?? TimeSpan.FromHours(1);
-            _layer2BatchSize    = Math.Max(1, layer2BatchSize);
-            _coarseDensityLimit = Math.Max(10, coarseDensityLimit);
-            Clamp();
+            _days = Math.Clamp(initialDays, MinDays, MaxDays);
+            MaxVouchersPerChunk = Math.Clamp(linesBatchSize, 5, 200);
+            CoarseDensityLimit = Math.Max(50, densityLimit);
         }
 
-        public TimeSpan CurrentWindow    => _window;
-        public TimeSpan MinWindow        => _minWindow;
-        public int MaxVouchersPerChunk   => _layer2BatchSize;
-        public int CoarseDensityLimit    => _coarseDensityLimit;
+        public int WindowDays => _days;
+        public TimeSpan CurrentWindow => TimeSpan.FromDays(_days);
+        public TimeSpan MinWindow => TimeSpan.FromDays(MinDays);
+        public bool CanShrink => _days > MinDays;
+        public int MaxVouchersPerChunk { get; private set; }
+        public int CoarseDensityLimit { get; }
 
-        public void Adjust(TimeSpan elapsed, int voucherCount, long bytesReceived, bool failed, bool isSafeMode)
+        /// <summary>After a window: grow after two quiet ones, halve when overloaded.</summary>
+        public void Adjust(int voucherCount, bool overloaded)
         {
-            if (_isSafeModeActive || isSafeMode)
+            if (overloaded)
             {
-                // Safe mode: lock at MinWindow, never grow
-                _window = _minWindow;
+                _quietWindows = 0;
+                _days = Math.Max(MinDays, _days / 2);
                 return;
             }
 
-            if (failed)
-            {
-                _stableChunksCount = 0;
-                ScaleWindow(0.5);
-                return;
-            }
+            if (_safeMode) return;
 
-            // Grow window slowly only when comfortably under the density limit
-            if (voucherCount < _coarseDensityLimit / 2)
+            if (voucherCount < CoarseDensityLimit / 4)
             {
-                _stableChunksCount++;
-                if (_stableChunksCount >= 3)
+                if (++_quietWindows >= 2)
                 {
-                    ScaleWindow(2.0);
-                    _stableChunksCount = 0;
+                    _days = Math.Min(MaxDays, _days * 2);
+                    _quietWindows = 0;
                 }
             }
             else
             {
-                // Near the density limit — hold steady, don't grow
-                _stableChunksCount = 0;
+                _quietWindows = 0;
             }
         }
 
+        /// <summary>After repeated failures: one day at a time and smaller line batches.</summary>
         public void ActivateSafeMode()
         {
-            _isSafeModeActive  = true;
-            _window            = _minWindow;
-            _stableChunksCount = 0;
+            _safeMode = true;
+            _days = MinDays;
+            MaxVouchersPerChunk = Math.Max(5, MaxVouchersPerChunk / 2);
         }
 
         public void ReduceVoucherCapAndWindow()
         {
-            ScaleWindow(0.5);
-        }
-
-        private void ScaleWindow(double factor)
-        {
-            var ticks = Math.Max(_minWindow.Ticks,
-                            Math.Min(_maxWindow.Ticks, (long)(_window.Ticks * factor)));
-            _window = TimeSpan.FromTicks(ticks);
-        }
-
-        private void Clamp()
-        {
-            if (_window < _minWindow) _window = _minWindow;
-            if (_window > _maxWindow) _window = _maxWindow;
+            _days = Math.Max(MinDays, _days / 2);
+            MaxVouchersPerChunk = Math.Max(5, MaxVouchersPerChunk * 2 / 3);
         }
     }
 }

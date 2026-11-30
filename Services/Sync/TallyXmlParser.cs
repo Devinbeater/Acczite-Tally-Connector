@@ -6,492 +6,304 @@ using Acczite20.Models;
 
 namespace Acczite20.Services.Sync
 {
+    /// <summary>
+    /// Turns Tally voucher XML into Voucher entities.
+    ///
+    /// TALLY SIGN RULE: in voucher ledger lines a NEGATIVE AMOUNT IS A DEBIT and a positive
+    /// amount is a credit (a Payment debits "Insurance Expense" with AMOUNT -12000.00 and
+    /// credits the bank with 12000.00 — see DayBook-utf8.xml in this repo).
+    ///
+    /// Ledger lines come from two places, depending on how the voucher was entered:
+    ///   • ALLLEDGERENTRIES.LIST — every line of an accounting-mode voucher, and the
+    ///     party / tax lines of an item invoice;
+    ///   • ALLINVENTORYENTRIES.LIST › ACCOUNTINGALLOCATIONS.LIST — the sales/purchase
+    ///     ledger of an item invoice.
+    /// <see cref="FinalizeVoucher"/> picks whichever combination balances.
+    /// </summary>
     public class TallyXmlParser
     {
         public IEnumerable<XElement> ParseResponse(string xmlContent, string elementName)
         {
-            if (string.IsNullOrWhiteSpace(xmlContent))
-                return new List<XElement>();
-
-            try
-            {
-                // Use non-strict XmlReader to ignore 0x04 and other control chars from Tally
-                var settings = new System.Xml.XmlReaderSettings { CheckCharacters = false };
-                using var reader = new System.IO.StringReader(xmlContent);
-                using var xmlReader = System.Xml.XmlReader.Create(reader, settings);
-                var document = XDocument.Load(xmlReader);
-                return document.Descendants(elementName);
-            }
-            catch { return new List<XElement>(); }
+            var doc = TallyValue.LoadXml(xmlContent);
+            return doc == null ? new List<XElement>() : doc.Descendants(elementName).ToList();
         }
 
         public MongoDB.Bson.BsonDocument ParseNodeToBson(XElement element)
         {
             var doc = new MongoDB.Bson.BsonDocument();
             foreach (var attr in element.Attributes())
-            {
                 doc[attr.Name.LocalName] = attr.Value;
-            }
             foreach (var child in element.Elements())
-            {
-                if (!child.HasElements)
-                {
-                    doc[child.Name.LocalName] = child.Value;
-                }
-                else
-                {
-                    doc[child.Name.LocalName] = ParseNodeToBson(child);
-                }
-            }
+                doc[child.Name.LocalName] = child.HasElements ? ParseNodeToBson(child) : child.Value;
             return doc;
         }
 
-        private string GetValue(XElement parent, string tagName)
+        /// <summary>Tally's MASTERID of a VOUCHER element (trimmed), or empty.</summary>
+        public static string GetMasterId(XElement vNode)
         {
-            if (parent == null) return string.Empty;
-
-            // Normalize Probe (Element + Attribute + Case)
-            var val = parent.Element(tagName)?.Value 
-                ?? parent.Attribute(tagName)?.Value 
-                ?? parent.Element(tagName.ToUpper())?.Value 
-                ?? parent.Attribute(tagName.ToUpper())?.Value
-                ?? parent.Element(tagName.ToLower())?.Value;
-
-            if (val != null) return val.Trim();
-
-            // Scoped Deep Probe fallback (handles wrappers but avoids lists)
-            return parent.Descendants()
-                .Where(x => !x.Name.LocalName.EndsWith(".LIST", StringComparison.OrdinalIgnoreCase))
-                .FirstOrDefault(x => x.Name.LocalName.Equals(tagName, StringComparison.OrdinalIgnoreCase))?.Value?.Trim() ?? string.Empty;
+            var id = TallyValue.Get(vNode, "MASTERID");
+            return id.Length > 0 ? id : string.Empty;
         }
 
-        // ── Two-pass pipeline helpers ────────────────────────────────────────────
-        //
-        // Pass 1 — ParseVoucherHeader
-        //   Called with AccziteVoucherHeaders response (scalar fields only).
-        //   Returns a Voucher shell with empty collections and TotalAmount=0.
-        //   Tally serialises ~1/10th the bytes of the old single-pass pipeline.
-        //
-        // Pass 2 — MergeVoucherDetail
-        //   Called with AccziteVoucherDetail response (ALLLEDGERENTRIES.*, ALLINVENTORYENTRIES.*).
-        //   Populates LedgerEntries, InventoryAllocations, GstBreakdowns on the existing shell.
-        //   Runs the double-entry integrity check and sets TotalAmount.
-        //   Returns false when the voucher is unbalanced (caller routes to Dead Letter).
-        //
-        // ParseVoucherEntity — kept for backward compatibility; does both passes in one shot.
-
-        public Acczite20.Models.Voucher? ParseVoucherHeader(XElement vNode, Guid orgId, Guid companyId)
+        /// <summary>
+        /// The stable key stored as Voucher.TallyMasterId: Tally's REMOTEID/GUID (unique across
+        /// companies), falling back to the company-local MASTERID.
+        /// </summary>
+        public static string GetStableId(XElement vNode, string masterId)
         {
-            var now = DateTimeOffset.UtcNow;
-            var vTypeName = GetValue(vNode, "VOUCHERTYPENAME");
-            if (string.IsNullOrEmpty(vTypeName)) vTypeName = "Journal";
+            var remoteId = TallyValue.Clean(vNode.Attribute("REMOTEID")?.Value);
+            if (remoteId.Length > 0) return remoteId;
+            var guid = TallyValue.Get(vNode, "GUID");
+            if (guid.Length > 0) return guid;
+            return masterId.Length > 0 ? "MID:" + masterId : string.Empty;
+        }
 
-            var voucher = new Acczite20.Models.Voucher
+        /// <summary>Voucher shell from the header pass (no lines yet).</summary>
+        public Voucher? ParseVoucherHeader(XElement vNode, Guid orgId, Guid companyId)
+        {
+            var masterId = GetMasterId(vNode);
+            var stableId = GetStableId(vNode, masterId);
+            if (stableId.Length == 0) return null;
+
+            var now = DateTimeOffset.UtcNow;
+            var typeName = TallyValue.Get(vNode, "VOUCHERTYPENAME");
+            if (typeName.Length == 0) typeName = TallyValue.Clean(vNode.Attribute("VCHTYPE")?.Value);
+            if (typeName.Length == 0) typeName = "Journal";
+
+            var date = TallyValue.Date(TallyValue.Get(vNode, "DATE"))
+                       ?? TallyValue.Date(TallyValue.Get(vNode, "EFFECTIVEDATE"));
+            if (date == null) return null; // a voucher without a date cannot be placed in the books
+
+            var voucherNumber = TallyValue.Get(vNode, "VOUCHERNUMBER");
+            var reference = TallyValue.Get(vNode, "REFERENCE");
+
+            return new Voucher
             {
                 Id = Guid.NewGuid(),
                 OrganizationId = orgId,
                 CompanyId = companyId,
-                TallyMasterId = vNode.Attribute("REMOTEID")?.Value
-                                ?? GetValue(vNode, "MASTERID")
-                                ?? GetValue(vNode, "VOUCHERNUMBER")
-                                ?? Guid.NewGuid().ToString(),
-                VoucherNumber  = GetValue(vNode, "VOUCHERNUMBER"),
-                ReferenceNumber = GetValue(vNode, "REFERENCE"),
-                Narration      = GetValue(vNode, "NARRATION"),
-                VoucherTypeId  = Guid.Empty,
-                VoucherDate    = DateTimeOffset.TryParseExact(GetValue(vNode, "DATE"), "yyyyMMdd", null,
-                                     System.Globalization.DateTimeStyles.None, out var d) ? d : DateTimeOffset.UtcNow,
-                TotalAmount    = 0,
-                IsCancelled    = GetValue(vNode, "ISCANCELLED").Equals("Yes", StringComparison.OrdinalIgnoreCase),
-                IsOptional     = GetValue(vNode, "ISOPTIONAL").Equals("Yes", StringComparison.OrdinalIgnoreCase),
-                AlterId        = int.TryParse(GetValue(vNode, "ALTERID"), out var aid) ? aid : 0,
-                LastModified   = now,
-                CreatedAt      = now,
-                UpdatedAt      = now,
-                VoucherType    = new Acczite20.Models.VoucherType { Name = vTypeName },
-                LedgerEntries        = new List<Acczite20.Models.LedgerEntry>(),
-                InventoryAllocations = new List<Acczite20.Models.InventoryAllocation>(),
-                BillAllocations      = new List<Acczite20.Models.BillAllocation>(),
-                GstBreakdowns        = new List<Acczite20.Models.GstBreakdown>()
+                TallyMasterId = stableId,
+                VoucherNumber = voucherNumber,
+                ReferenceNumber = reference.Length > 0 ? reference : voucherNumber,
+                Narration = TallyValue.Get(vNode, "NARRATION"),
+                VoucherTypeId = Guid.Empty,
+                VoucherDate = date.Value,
+                TotalAmount = 0,
+                IsCancelled = TallyValue.IsYes(TallyValue.Get(vNode, "ISCANCELLED")),
+                IsOptional = TallyValue.IsYes(TallyValue.Get(vNode, "ISOPTIONAL")),
+                AlterId = (int)Math.Min(int.MaxValue, TallyValue.Long(TallyValue.Get(vNode, "ALTERID"))),
+                TallyAlterId = TallyValue.Long(TallyValue.Get(vNode, "ALTERID")),
+                LastModified = now,
+                CreatedAt = now,
+                UpdatedAt = now,
+                VoucherType = new VoucherType { Name = typeName },
+                LedgerEntries = new List<LedgerEntry>(),
+                InventoryAllocations = new List<InventoryAllocation>(),
+                BillAllocations = new List<BillAllocation>(),
+                GstBreakdowns = new List<GstBreakdown>()
             };
-
-            if (string.IsNullOrWhiteSpace(voucher.ReferenceNumber))
-                voucher.ReferenceNumber = voucher.VoucherNumber;
-
-            return voucher;
         }
 
-        // Returns true when the voucher passes the double-entry integrity check.
-        // Returns false when unbalanced — caller should route to Dead Letter Queue.
-        public bool MergeVoucherDetail(XElement vNode, Acczite20.Models.Voucher voucher)
+        /// <summary>Party ledger named in the header, used to flag the party line.</summary>
+        public static string GetPartyLedgerName(XElement vNode) => TallyValue.Get(vNode, "PARTYLEDGERNAME");
+
+        /// <summary>Adds the ALLLEDGERENTRIES lines (with their bills, nested stock and GST).</summary>
+        public bool MergeLedgerEntries(XElement vNode, Voucher voucher)
         {
-            var isCancelled = GetValue(vNode, "ISCANCELLED");
-            if (!string.IsNullOrEmpty(isCancelled))
-                voucher.IsCancelled = isCancelled.Equals("Yes", StringComparison.OrdinalIgnoreCase);
+            ApplyScalarUpdates(vNode, voucher);
 
-            var isOptional = GetValue(vNode, "ISOPTIONAL");
-            if (!string.IsNullOrEmpty(isOptional))
-                voucher.IsOptional = isOptional.Equals("Yes", StringComparison.OrdinalIgnoreCase);
-
-            var refNum = GetValue(vNode, "REFERENCE");
-            if (!string.IsNullOrEmpty(refNum))
-                voucher.ReferenceNumber = refNum;
-
-            var narration = GetValue(vNode, "NARRATION");
-            if (!string.IsNullOrEmpty(narration))
-                voucher.Narration = narration;
-
-            var orgId = voucher.OrganizationId;
-            var inventoryKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            // 1. Ledger entries (and anything nested under them)
-            var ledgerNodes = vNode.Descendants()
-                .Where(x => x.Name.LocalName.Equals("ALLLEDGERENTRIES.LIST", StringComparison.OrdinalIgnoreCase) ||
-                            x.Name.LocalName.Equals("LEDGERENTRIES.LIST",    StringComparison.OrdinalIgnoreCase));
-
-            foreach (var lNode in ledgerNodes)
+            foreach (var lNode in TallyValue.Children(vNode, "ALLLEDGERENTRIES.LIST", "LEDGERENTRIES.LIST"))
             {
-                var ledgerName = GetValue(lNode, "LEDGERNAME");
-                if (string.IsNullOrWhiteSpace(ledgerName)) continue;
+                var entry = BuildLedgerEntry(lNode, voucher);
+                if (entry == null) continue;
+                voucher.LedgerEntries.Add(entry);
 
-                decimal amount = decimal.TryParse(GetValue(lNode, "AMOUNT"), out var a) ? a : 0;
-                // TALLY SIGN CONVENTION (CRITICAL — DO NOT CHANGE):
-                // +Amount → Debit  |  -Amount → Credit
-                // Source: Tally ALLLEDGERENTRIES.AMOUNT spec + master sync comment
-                // Changing this breaks Trial Balance, P&L, Balance Sheet, GST — system-wide.
-                decimal debit  = amount > 0 ? amount : 0;
-                decimal credit = amount < 0 ? Math.Abs(amount) : 0;
+                // Stock lines entered against a ledger (accounting-invoice mode)
+                foreach (var iNode in TallyValue.Children(lNode, "INVENTORYALLOCATIONS.LIST"))
+                    AddInventoryLine(iNode, voucher);
 
-                // Invariant guard: catch future regressions immediately at parse time
-                if (amount > 0 && credit != 0) throw new InvalidOperationException($"Sign invariant violated for '{ledgerName}': positive amount mapped to Credit.");
-                if (amount < 0 && debit   != 0) throw new InvalidOperationException($"Sign invariant violated for '{ledgerName}': negative amount mapped to Debit.");
-
-                voucher.LedgerEntries.Add(new Acczite20.Models.LedgerEntry
+                foreach (var bNode in TallyValue.Children(lNode, "BILLALLOCATIONS.LIST"))
                 {
-                    Id            = Guid.NewGuid(),
-                    OrganizationId = orgId,
-                    VoucherId     = voucher.Id,
-                    LedgerName    = ledgerName,
-                    DebitAmount   = debit,
-                    CreditAmount  = credit,
-                    IsPartyLedger = GetValue(lNode, "ISPARTYLEDGER").Equals("Yes", StringComparison.OrdinalIgnoreCase)
-                });
-
-                // Inventory allocations nested under ledger entries
-                foreach (var iNode in lNode.Descendants().Where(x =>
-                             x.Name.LocalName.Equals("INVENTORYALLOCATIONS.LIST", StringComparison.OrdinalIgnoreCase)))
-                {
-                    var stockItem = GetValue(iNode, "STOCKITEMNAME");
-                    if (!string.IsNullOrWhiteSpace(stockItem))
-                        TryAddInventoryAllocation(voucher, inventoryKeys, iNode, stockItem, orgId);
-                }
-                
-                // Bill allocations nested under ledger entries
-                foreach (var bNode in lNode.Descendants().Where(x =>
-                             x.Name.LocalName.Equals("BILLALLOCATIONS.LIST", StringComparison.OrdinalIgnoreCase)))
-                {
-                    var bName = GetValue(bNode, "NAME");
-                    if (!string.IsNullOrWhiteSpace(bName))
+                    var billName = TallyValue.Get(bNode, "NAME");
+                    if (billName.Length == 0) continue;
+                    voucher.BillAllocations.Add(new BillAllocation
                     {
-                        voucher.BillAllocations.Add(new Acczite20.Models.BillAllocation
-                        {
-                            Id = Guid.NewGuid(),
-                            OrganizationId = orgId,
-                            VoucherId = voucher.Id,
-                            LedgerId = Guid.Empty, // Will be matched during bulk insert to the correct ledger record
-                            BillName = bName,
-                            BillType = GetValue(bNode, "BILLTYPE"),
-                            Amount = decimal.TryParse(GetValue(bNode, "AMOUNT"), out var bAmt) ? Math.Abs(bAmt) : 0
-                        });
-                    }
+                        Id = Guid.NewGuid(),
+                        OrganizationId = voucher.OrganizationId,
+                        VoucherId = voucher.Id,
+                        LedgerId = Guid.Empty,
+                        BillName = billName,
+                        BillType = TallyValue.Get(bNode, "BILLTYPE"),
+                        Amount = Math.Abs(TallyValue.Amount(TallyValue.Get(bNode, "AMOUNT")))
+                    });
                 }
 
-                // GST breakdowns nested under ledger entries
-                if (ledgerName.Contains("GST", StringComparison.OrdinalIgnoreCase))
-                {
-                    var taxNodes = lNode.Descendants()
-                        .Where(x => x.Name.LocalName.Equals("TAXCLASSIFICATIONDETAILS.LIST", StringComparison.OrdinalIgnoreCase))
-                        .ToList();
-
-                    foreach (var tx in taxNodes)
-                    {
-                        var taxType = GetValue(tx, "TAXCLASSIFICATIONNAME");
-                        voucher.GstBreakdowns.Add(new Acczite20.Models.GstBreakdown
-                        {
-                            Id             = Guid.NewGuid(),
-                            OrganizationId = orgId,
-                            VoucherId      = voucher.Id,
-                            TaxType        = string.IsNullOrEmpty(taxType) ? ledgerName : taxType,
-                            AssessableValue = decimal.TryParse(GetValue(tx, "ASSESSABLEVALUE"), out var av) ? av : 0,
-                            TaxRate        = decimal.TryParse(GetValue(tx, "TAXRATE"), out var tr) ? tr : 0,
-                            TaxAmount      = Math.Abs(credit > 0 ? credit : debit)
-                        });
-                    }
-
-                    if (taxNodes.Count == 0)
-                    {
-                        voucher.GstBreakdowns.Add(new Acczite20.Models.GstBreakdown
-                        {
-                            Id             = Guid.NewGuid(),
-                            OrganizationId = orgId,
-                            VoucherId      = voucher.Id,
-                            TaxType        = ledgerName,
-                            TaxAmount      = Math.Abs(credit > 0 ? credit : debit)
-                        });
-                    }
-                }
+                AddGstLine(lNode, entry, voucher);
             }
-
-            // 2. Root-level inventory entries (non-accounting vouchers expose these at the VOUCHER level)
-            foreach (var iNode in vNode.Descendants().Where(x =>
-                         x.Name.LocalName.Equals("ALLINVENTORYENTRIES.LIST", StringComparison.OrdinalIgnoreCase) ||
-                         x.Name.LocalName.Equals("INVENTORYENTRIES.LIST",    StringComparison.OrdinalIgnoreCase)))
-            {
-                var stockItem = GetValue(iNode, "STOCKITEMNAME");
-                if (!string.IsNullOrWhiteSpace(stockItem))
-                    TryAddInventoryAllocation(voucher, inventoryKeys, iNode, stockItem, orgId);
-            }
-
-            // 3. Double-entry integrity check
-            decimal totalDebit  = voucher.LedgerEntries.Sum(e => e.DebitAmount);
-            decimal totalCredit = voucher.LedgerEntries.Sum(e => e.CreditAmount);
-
-            if (Math.Abs(totalDebit - totalCredit) > 0.01m && !voucher.IsCancelled)
-                return false; // caller routes to Dead Letter Queue
-
-            voucher.TotalAmount = totalCredit;
             return true;
         }
 
-        // ── 3-pass split helpers (used when at MinWindow with overload) ─────────────
-        //
-        // Pass 2a — MergeLedgerEntries
-        //   Source: AccziteVoucherLedgers  (MASTERID, ALLLEDGERENTRIES.*)
-        //   Processes: ledger entries + nested inventory + nested GST
-        //   Runs the double-entry integrity check and sets TotalAmount.
-        //   Returns false when unbalanced.
-        //
-        // Pass 2b — MergeInventoryEntries
-        //   Source: AccziteVoucherInventory  (MASTERID, ALLINVENTORYENTRIES.*)
-        //   Processes: root-level inventory entries only — no integrity check needed
-        //   (accounting balance is entirely determined by ALLLEDGERENTRIES).
-
-        public bool MergeLedgerEntries(XElement vNode, Acczite20.Models.Voucher voucher)
+        /// <summary>
+        /// Adds the ALLINVENTORYENTRIES stock lines. The ledger lines found under them
+        /// (ACCOUNTINGALLOCATIONS — the sales/purchase ledger of an item invoice) are returned
+        /// separately; <see cref="FinalizeVoucher"/> decides whether they belong in the voucher.
+        /// </summary>
+        public void MergeInventoryEntries(XElement vNode, Voucher voucher, List<LedgerEntry>? accountingAllocations = null)
         {
-            var isCancelled = GetValue(vNode, "ISCANCELLED");
-            if (!string.IsNullOrEmpty(isCancelled))
-                voucher.IsCancelled = isCancelled.Equals("Yes", StringComparison.OrdinalIgnoreCase);
+            ApplyScalarUpdates(vNode, voucher);
 
-            var isOptional = GetValue(vNode, "ISOPTIONAL");
-            if (!string.IsNullOrEmpty(isOptional))
-                voucher.IsOptional = isOptional.Equals("Yes", StringComparison.OrdinalIgnoreCase);
-
-            var refNum = GetValue(vNode, "REFERENCE");
-            if (!string.IsNullOrEmpty(refNum))
-                voucher.ReferenceNumber = refNum;
-
-            var narration = GetValue(vNode, "NARRATION");
-            if (!string.IsNullOrEmpty(narration))
-                voucher.Narration = narration;
-
-            var orgId = voucher.OrganizationId;
-            var inventoryKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            var ledgerNodes = vNode.Descendants()
-                .Where(x => x.Name.LocalName.Equals("ALLLEDGERENTRIES.LIST", StringComparison.OrdinalIgnoreCase) ||
-                            x.Name.LocalName.Equals("LEDGERENTRIES.LIST",    StringComparison.OrdinalIgnoreCase));
-
-            foreach (var lNode in ledgerNodes)
+            foreach (var iNode in TallyValue.Children(vNode, "ALLINVENTORYENTRIES.LIST", "INVENTORYENTRIES.LIST",
+                         "INVENTORYENTRIESIN.LIST", "INVENTORYENTRIESOUT.LIST"))
             {
-                var ledgerName = GetValue(lNode, "LEDGERNAME");
-                if (string.IsNullOrWhiteSpace(ledgerName)) continue;
+                AddInventoryLine(iNode, voucher);
 
-                decimal amount = decimal.TryParse(GetValue(lNode, "AMOUNT"), out var a) ? a : 0;
-                // TALLY SIGN CONVENTION (CRITICAL — DO NOT CHANGE):
-                // +Amount → Debit  |  -Amount → Credit
-                // Source: Tally ALLLEDGERENTRIES.AMOUNT spec + master sync comment
-                // Changing this breaks Trial Balance, P&L, Balance Sheet, GST — system-wide.
-                decimal debit  = amount > 0 ? amount : 0;
-                decimal credit = amount < 0 ? Math.Abs(amount) : 0;
-
-                // Invariant guard: catch future regressions immediately at parse time
-                if (amount > 0 && credit != 0) throw new InvalidOperationException($"Sign invariant violated for '{ledgerName}': positive amount mapped to Credit.");
-                if (amount < 0 && debit   != 0) throw new InvalidOperationException($"Sign invariant violated for '{ledgerName}': negative amount mapped to Debit.");
-
-                voucher.LedgerEntries.Add(new Acczite20.Models.LedgerEntry
+                if (accountingAllocations == null) continue;
+                foreach (var aNode in TallyValue.Children(iNode, "ACCOUNTINGALLOCATIONS.LIST"))
                 {
-                    Id             = Guid.NewGuid(),
-                    OrganizationId = orgId,
-                    VoucherId      = voucher.Id,
-                    LedgerName     = ledgerName,
-                    DebitAmount    = debit,
-                    CreditAmount   = credit,
-                    IsPartyLedger  = GetValue(lNode, "ISPARTYLEDGER").Equals("Yes", StringComparison.OrdinalIgnoreCase)
-                });
-
-                foreach (var iNode in lNode.Descendants().Where(x =>
-                             x.Name.LocalName.Equals("INVENTORYALLOCATIONS.LIST", StringComparison.OrdinalIgnoreCase)))
-                {
-                    var stockItem = GetValue(iNode, "STOCKITEMNAME");
-                    if (!string.IsNullOrWhiteSpace(stockItem))
-                        TryAddInventoryAllocation(voucher, inventoryKeys, iNode, stockItem, orgId);
+                    var entry = BuildLedgerEntry(aNode, voucher);
+                    if (entry != null) accountingAllocations.Add(entry);
                 }
-                
-                // Bill allocations nested under ledger entries (Split Pass)
-                foreach (var bNode in lNode.Descendants().Where(x =>
-                             x.Name.LocalName.Equals("BILLALLOCATIONS.LIST", StringComparison.OrdinalIgnoreCase)))
-                {
-                    var bName = GetValue(bNode, "NAME");
-                    if (!string.IsNullOrWhiteSpace(bName))
-                    {
-                         voucher.BillAllocations.Add(new Acczite20.Models.BillAllocation
-                         {
-                             Id = Guid.NewGuid(),
-                             OrganizationId = orgId,
-                             VoucherId = voucher.Id,
-                             LedgerId = Guid.Empty,
-                             BillName = bName,
-                             BillType = GetValue(bNode, "BILLTYPE"),
-                             Amount = decimal.TryParse(GetValue(bNode, "AMOUNT"), out var bAmt) ? Math.Abs(bAmt) : 0
-                         });
-                    }
-                }
-
-                if (ledgerName.Contains("GST", StringComparison.OrdinalIgnoreCase))
-                {
-                    var taxNodes = lNode.Descendants()
-                        .Where(x => x.Name.LocalName.Equals("TAXCLASSIFICATIONDETAILS.LIST", StringComparison.OrdinalIgnoreCase))
-                        .ToList();
-
-                    foreach (var tx in taxNodes)
-                    {
-                        var taxType = GetValue(tx, "TAXCLASSIFICATIONNAME");
-                        voucher.GstBreakdowns.Add(new Acczite20.Models.GstBreakdown
-                        {
-                            Id              = Guid.NewGuid(),
-                            OrganizationId  = orgId,
-                            VoucherId       = voucher.Id,
-                            TaxType         = string.IsNullOrEmpty(taxType) ? ledgerName : taxType,
-                            AssessableValue = decimal.TryParse(GetValue(tx, "ASSESSABLEVALUE"), out var av) ? av : 0,
-                            TaxRate         = decimal.TryParse(GetValue(tx, "TAXRATE"), out var tr) ? tr : 0,
-                            TaxAmount       = Math.Abs(credit > 0 ? credit : debit)
-                        });
-                    }
-
-                    if (taxNodes.Count == 0)
-                    {
-                        voucher.GstBreakdowns.Add(new Acczite20.Models.GstBreakdown
-                        {
-                            Id             = Guid.NewGuid(),
-                            OrganizationId = orgId,
-                            VoucherId      = voucher.Id,
-                            TaxType        = ledgerName,
-                            TaxAmount      = Math.Abs(credit > 0 ? credit : debit)
-                        });
-                    }
-                }
-            }
-
-            decimal totalDebit  = voucher.LedgerEntries.Sum(e => e.DebitAmount);
-            decimal totalCredit = voucher.LedgerEntries.Sum(e => e.CreditAmount);
-            if (Math.Abs(totalDebit - totalCredit) > 0.01m && !voucher.IsCancelled)
-                return false;
-
-            voucher.TotalAmount = totalCredit;
-            return true;
-        }
-
-        // No integrity check — root-level inventory does not affect accounting balance.
-        public void MergeInventoryEntries(XElement vNode, Acczite20.Models.Voucher voucher)
-        {
-            var isCancelled = GetValue(vNode, "ISCANCELLED");
-            if (!string.IsNullOrEmpty(isCancelled))
-                voucher.IsCancelled = isCancelled.Equals("Yes", StringComparison.OrdinalIgnoreCase);
-
-            var isOptional = GetValue(vNode, "ISOPTIONAL");
-            if (!string.IsNullOrEmpty(isOptional))
-                voucher.IsOptional = isOptional.Equals("Yes", StringComparison.OrdinalIgnoreCase);
-
-            var refNum = GetValue(vNode, "REFERENCE");
-            if (!string.IsNullOrEmpty(refNum))
-                voucher.ReferenceNumber = refNum;
-
-            var narration = GetValue(vNode, "NARRATION");
-            if (!string.IsNullOrEmpty(narration))
-                voucher.Narration = narration;
-
-            var inventoryKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var iNode in vNode.Descendants().Where(x =>
-                         x.Name.LocalName.Equals("ALLINVENTORYENTRIES.LIST", StringComparison.OrdinalIgnoreCase) ||
-                         x.Name.LocalName.Equals("INVENTORYENTRIES.LIST",    StringComparison.OrdinalIgnoreCase)))
-            {
-                var stockItem = GetValue(iNode, "STOCKITEMNAME");
-                if (!string.IsNullOrWhiteSpace(stockItem))
-                    TryAddInventoryAllocation(voucher, inventoryKeys, iNode, stockItem, voucher.OrganizationId);
             }
         }
 
-        // Single-pass convenience wrapper — used by any code path that still provides
-        // a full VOUCHER element containing both header fields and ledger detail.
-        public Acczite20.Models.Voucher? ParseVoucherEntity(XElement vNode, Guid orgId, Guid companyId)
+        public void MergeInventoryEntries(XElement vNode, Voucher voucher) => MergeInventoryEntries(vNode, voucher, null);
+
+        /// <summary>
+        /// Picks the ledger lines that make the voucher balance, sets the total, and returns
+        /// null when it balances or the reason when it does not.
+        /// </summary>
+        public string? FinalizeVoucher(Voucher voucher, IReadOnlyList<LedgerEntry> accountingAllocations, string partyLedgerName = "")
+        {
+            static (decimal dr, decimal cr) Totals(IEnumerable<LedgerEntry> lines) =>
+                (lines.Sum(e => e.DebitAmount), lines.Sum(e => e.CreditAmount));
+
+            var main = voucher.LedgerEntries.ToList();
+            var (dr, cr) = Totals(main);
+
+            if (accountingAllocations.Count > 0 && Math.Abs(dr - cr) > 0.01m)
+            {
+                var withAllocations = main.Concat(accountingAllocations).ToList();
+                var (dr2, cr2) = Totals(withAllocations);
+                if (Math.Abs(dr2 - cr2) <= 0.01m || Math.Abs(dr2 - cr2) < Math.Abs(dr - cr))
+                {
+                    foreach (var a in accountingAllocations) voucher.LedgerEntries.Add(a);
+                    (dr, cr) = (dr2, cr2);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(partyLedgerName))
+            {
+                foreach (var e in voucher.LedgerEntries)
+                {
+                    if (string.Equals(e.LedgerName, partyLedgerName, StringComparison.OrdinalIgnoreCase))
+                        e.IsPartyLedger = true;
+                }
+            }
+
+            voucher.TotalAmount = dr;
+
+            // Cancelled vouchers carry no amounts; inventory-only vouchers (Stock Journal,
+            // Physical Stock, non-accounting notes) have no ledger lines at all. Both are valid.
+            if (voucher.IsCancelled || voucher.LedgerEntries.Count == 0) return null;
+
+            return Math.Abs(dr - cr) <= 0.01m ? null : $"Debit {dr:0.00} and credit {cr:0.00} do not match";
+        }
+
+        /// <summary>Single-pass parse of a full VOUCHER element (header and all lines).</summary>
+        public Voucher? ParseVoucherEntity(XElement vNode, Guid orgId, Guid companyId)
         {
             var voucher = ParseVoucherHeader(vNode, orgId, companyId);
             if (voucher == null) return null;
-            return MergeVoucherDetail(vNode, voucher) ? voucher : null;
+            MergeLedgerEntries(vNode, voucher);
+            var allocations = new List<LedgerEntry>();
+            MergeInventoryEntries(vNode, voucher, allocations);
+            return FinalizeVoucher(voucher, allocations, GetPartyLedgerName(vNode)) == null ? voucher : null;
         }
 
-        private void TryAddInventoryAllocation(
-            Acczite20.Models.Voucher voucher,
-            HashSet<string> inventoryKeys,
-            XElement inventoryNode,
-            string stockItem,
-            Guid orgId)
+        /// <summary>Kept for older callers: ledger + inventory + balance check in one call.</summary>
+        public bool MergeVoucherDetail(XElement vNode, Voucher voucher)
         {
-            var actualQuantity = ParseLeadingDecimal(GetValue(inventoryNode, "ACTUALQTY"));
-            var billedQuantity = ParseLeadingDecimal(GetValue(inventoryNode, "BILLEDQTY"));
-            var rate = ParseRate(GetValue(inventoryNode, "RATE"));
-            var amount = decimal.TryParse(GetValue(inventoryNode, "AMOUNT"), out var parsedAmount) ? Math.Abs(parsedAmount) : 0;
+            MergeLedgerEntries(vNode, voucher);
+            var allocations = new List<LedgerEntry>();
+            MergeInventoryEntries(vNode, voucher, allocations);
+            return FinalizeVoucher(voucher, allocations, GetPartyLedgerName(vNode)) == null;
+        }
 
-            var key = $"{stockItem}|{actualQuantity}|{billedQuantity}|{rate}|{amount}";
-            if (!inventoryKeys.Add(key))
-            {
-                return;
-            }
+        // ── helpers ────────────────────────────────────────────────────────────────
 
-            voucher.InventoryAllocations.Add(new Acczite20.Models.InventoryAllocation
+        private static void ApplyScalarUpdates(XElement vNode, Voucher voucher)
+        {
+            var cancelled = TallyValue.Get(vNode, "ISCANCELLED");
+            if (cancelled.Length > 0) voucher.IsCancelled = TallyValue.IsYes(cancelled);
+
+            var optional = TallyValue.Get(vNode, "ISOPTIONAL");
+            if (optional.Length > 0) voucher.IsOptional = TallyValue.IsYes(optional);
+        }
+
+        private static LedgerEntry? BuildLedgerEntry(XElement lNode, Voucher voucher)
+        {
+            var ledgerName = TallyValue.Get(lNode, "LEDGERNAME");
+            if (ledgerName.Length == 0) return null;
+
+            var amount = TallyValue.Amount(TallyValue.Get(lNode, "AMOUNT"));
+            return new LedgerEntry
             {
                 Id = Guid.NewGuid(),
-                OrganizationId = orgId,
+                OrganizationId = voucher.OrganizationId,
+                VoucherId = voucher.Id,
+                LedgerName = ledgerName,
+                // Negative = debit, positive = credit (Tally's rule, see class comment).
+                DebitAmount = amount < 0 ? -amount : 0m,
+                CreditAmount = amount > 0 ? amount : 0m,
+                IsPartyLedger = TallyValue.IsYes(TallyValue.Get(lNode, "ISPARTYLEDGER"))
+            };
+        }
+
+        private static void AddInventoryLine(XElement iNode, Voucher voucher)
+        {
+            var stockItem = TallyValue.Get(iNode, "STOCKITEMNAME");
+            if (stockItem.Length == 0) return;
+
+            voucher.InventoryAllocations.Add(new InventoryAllocation
+            {
+                Id = Guid.NewGuid(),
+                OrganizationId = voucher.OrganizationId,
                 VoucherId = voucher.Id,
                 StockItemName = stockItem,
-                ActualQuantity = actualQuantity,
-                BilledQuantity = billedQuantity,
-                Rate = rate,
-                Amount = amount
+                ActualQuantity = TallyValue.Quantity(TallyValue.Get(iNode, "ACTUALQTY")),
+                BilledQuantity = TallyValue.Quantity(TallyValue.Get(iNode, "BILLEDQTY")),
+                Rate = TallyValue.Rate(TallyValue.Get(iNode, "RATE")),
+                Amount = Math.Abs(TallyValue.Amount(TallyValue.Get(iNode, "AMOUNT")))
             });
         }
 
-        private static decimal ParseLeadingDecimal(string value)
+        private static readonly string[] GstMarkers = { "IGST", "CGST", "SGST", "UTGST", "GST", "CESS" };
+
+        private static void AddGstLine(XElement lNode, LedgerEntry entry, Voucher voucher)
         {
-            if (string.IsNullOrWhiteSpace(value))
+            var name = entry.LedgerName;
+            var marker = GstMarkers.FirstOrDefault(m => name.Contains(m, StringComparison.OrdinalIgnoreCase));
+            if (marker == null) return;
+
+            // One row per tax ledger line. Rate and assessable value come from the first
+            // tax-detail block when Tally sends one; the amount is the line's own amount.
+            var detail = lNode.Descendants().FirstOrDefault(x =>
+                x.Name.LocalName.Equals("TAXCLASSIFICATIONDETAILS.LIST", StringComparison.OrdinalIgnoreCase) ||
+                x.Name.LocalName.Equals("RATEDETAILS.LIST", StringComparison.OrdinalIgnoreCase));
+
+            var rateText = detail == null ? string.Empty : TallyValue.Get(detail, "TAXRATE");
+            if (rateText.Length == 0 && detail != null) rateText = TallyValue.Get(detail, "GSTRATE");
+
+            voucher.GstBreakdowns.Add(new GstBreakdown
             {
-                return 0;
-            }
-
-            var token = value.Split(' ')[0];
-            return decimal.TryParse(token, out var parsed) ? parsed : 0;
-        }
-
-        private static decimal ParseRate(string value)
-        {
-            if (string.IsNullOrWhiteSpace(value))
-            {
-                return 0;
-            }
-
-            var token = value.Split('/')[0];
-            return decimal.TryParse(token, out var parsed) ? parsed : 0;
+                Id = Guid.NewGuid(),
+                OrganizationId = voucher.OrganizationId,
+                VoucherId = voucher.Id,
+                TaxType = marker == "GST" || marker == "CESS" ? name : marker,
+                AssessableValue = detail == null ? 0m : Math.Abs(TallyValue.Amount(TallyValue.Get(detail, "ASSESSABLEVALUE"))),
+                TaxRate = TallyValue.Amount(rateText),
+                TaxAmount = entry.DebitAmount > 0 ? entry.DebitAmount : entry.CreditAmount
+            });
         }
     }
 }

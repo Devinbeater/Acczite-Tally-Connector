@@ -1,26 +1,33 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
-using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using Acczite20.Data;
+using Acczite20.Services;
 using Acczite20.Services.Navigation;
 using Microsoft.Data.SqlClient;
+using Microsoft.EntityFrameworkCore;
 using MongoDB.Bson;
 using MongoDB.Driver;
 using MySqlConnector;
 
 namespace Acczite20.Views.Pages
 {
+    /// <summary>
+    /// Where the user enters the database to sync into. Whatever is entered here is what the
+    /// app connects to; there is no built-in server.
+    /// </summary>
     public partial class DatabaseConnectionPage : Page
     {
-        private readonly string ConfigFile = "dbconfig.json";
-        private readonly INavigationService _navigationService;
-        private readonly Services.MongoService _mongoService;
+        private static readonly TimeSpan MongoTestTimeout = TimeSpan.FromSeconds(10);
 
-        public DatabaseConnectionPage(INavigationService navigationService, Services.MongoService mongoService)
+        private readonly INavigationService _navigationService;
+        private readonly MongoService _mongoService;
+
+        public DatabaseConnectionPage(INavigationService navigationService, MongoService mongoService)
         {
             _navigationService = navigationService;
             _mongoService = mongoService;
@@ -44,14 +51,21 @@ namespace Acczite20.Views.Pages
             UpdatePanelVisibility();
         }
 
+        private string SelectedDbType =>
+            DbTypeComboBox?.SelectedItem is ComboBoxItem item
+                ? item.Content?.ToString() ?? string.Empty
+                : DbTypeComboBox?.Text ?? string.Empty;
+
+        private bool IsMongoSelected =>
+            string.Equals(SelectedDbType, DatabaseSettings.MongoDb, StringComparison.OrdinalIgnoreCase);
+
         private void UpdatePanelVisibility()
         {
             if (SqlPanel == null || MongoPanel == null || DbTypeComboBox == null || CollectionsPanel == null) return;
 
             CollectionsPanel.Visibility = Visibility.Collapsed;
 
-            if (DbTypeComboBox.Text == "MongoDB"
-                || (DbTypeComboBox.SelectedItem is ComboBoxItem item && item.Content.ToString() == "MongoDB"))
+            if (IsMongoSelected)
             {
                 SqlPanel.Visibility = Visibility.Collapsed;
                 MongoPanel.Visibility = Visibility.Visible;
@@ -67,185 +81,245 @@ namespace Acczite20.Views.Pages
 
         private void LoadConfig()
         {
-            try
+            var saved = DatabaseSettingsStore.Load();
+            if (saved == null) return;
+
+            SelectDbType(saved.CanonicalType);
+            ServerBox.Text = saved.Server;
+            PortBox.Text = saved.Port;
+            DatabaseBox.Text = saved.Database;
+            UsernameBox.Text = saved.Username;
+            PasswordBox.Password = saved.Password;
+            MongoUriBox.Text = saved.MongoUri;
+        }
+
+        private void SelectDbType(string dbType)
+        {
+            foreach (var entry in DbTypeComboBox.Items)
             {
-                if (File.Exists(ConfigFile))
+                if (entry is ComboBoxItem item &&
+                    string.Equals(item.Content?.ToString(), dbType, StringComparison.OrdinalIgnoreCase))
                 {
-                    var configJson = File.ReadAllText(ConfigFile);
-                    var config = JsonSerializer.Deserialize<Dictionary<string, string>>(configJson);
-
-                    if (config != null)
-                    {
-                        if (config.ContainsKey("DbType")) DbTypeComboBox.Text = config["DbType"];
-
-                        if (config.ContainsKey("Server")) ServerBox.Text = config["Server"];
-                        if (config.ContainsKey("Port")) PortBox.Text = config["Port"];
-                        if (config.ContainsKey("Database")) DatabaseBox.Text = config["Database"];
-                        if (config.ContainsKey("Username")) UsernameBox.Text = config["Username"];
-                        if (config.ContainsKey("Password")) PasswordBox.Password = config["Password"];
-
-                        if (config.ContainsKey("MongoUri")) MongoUriBox.Text = config["MongoUri"];
-                    }
+                    DbTypeComboBox.SelectedItem = item;
+                    return;
                 }
-            }
-            catch
-            {
             }
         }
 
-        private void SaveConfig()
+        /// <summary>What the user typed. Only the fields of the chosen type are kept.</summary>
+        private DatabaseSettings ReadForm()
         {
-            try
+            var dbType = SelectedDbType;
+            if (string.Equals(dbType, DatabaseSettings.MongoDb, StringComparison.OrdinalIgnoreCase))
             {
-                var config = new Dictionary<string, string>
+                return new DatabaseSettings
                 {
-                    { "DbType", DbTypeComboBox.Text },
-                    { "Server", ServerBox.Text },
-                    { "Port", PortBox.Text },
-                    { "Database", DatabaseBox.Text },
-                    { "Username", UsernameBox.Text },
-                    { "Password", PasswordBox.Password },
-                    { "MongoUri", MongoUriBox.Text }
+                    DbType = DatabaseSettings.MongoDb,
+                    MongoUri = MongoUriBox.Text.Trim(),
                 };
+            }
 
-                var configJson = JsonSerializer.Serialize(config);
-                File.WriteAllText(ConfigFile, configJson);
-            }
-            catch
+            return new DatabaseSettings
             {
-            }
+                DbType = dbType,
+                Server = ServerBox.Text.Trim(),
+                Port = PortBox.Text.Trim(),
+                Database = DatabaseBox.Text.Trim(),
+                Username = UsernameBox.Text.Trim(),
+                Password = PasswordBox.Password,
+            };
         }
 
-        private void Next_Click(object sender, RoutedEventArgs e)
+        private void SetBusy(bool busy)
         {
-            bool isMongo = DbTypeComboBox.Text == "MongoDB"
-                || (DbTypeComboBox.SelectedItem is ComboBoxItem item && item.Content.ToString() == "MongoDB");
+            TestButton.IsEnabled = !busy;
+            SaveButton.IsEnabled = !busy;
+            DbTypeComboBox.IsEnabled = !busy;
+            Mouse.OverrideCursor = busy ? Cursors.Wait : null;
+        }
 
-            if (isMongo)
+        private async void Next_Click(object sender, RoutedEventArgs e)
+        {
+            var settings = ReadForm();
+            var problem = settings.Validate();
+            if (problem != null)
             {
-                if (string.IsNullOrWhiteSpace(MongoUriBox.Text))
-                {
-                    MessageBox.Show("Please provide a valid MongoDB Connection URI.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
-            }
-            else
-            {
-                if (string.IsNullOrWhiteSpace(ServerBox.Text) || string.IsNullOrWhiteSpace(DatabaseBox.Text))
-                {
-                    MessageBox.Show("Please fill out the Server and Database Name.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
+                MessageBox.Show(problem, "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
             }
 
-            SaveConfig();
-            _navigationService.NavigateTo(new TallySyncPage(new List<string>(), _navigationService));
+            SetBusy(true);
+            try
+            {
+                string readyMessage;
+                if (settings.IsMongo)
+                {
+                    var databaseName = settings.ResolveDatabaseName();
+                    var client = CreateTestMongoClient(settings);
+                    await client.GetDatabase(databaseName).RunCommandAsync((Command<BsonDocument>)"{ping:1}");
+                    readyMessage = $"MongoDB database \"{databaseName}\" is reachable.";
+                }
+                else
+                {
+                    // Connect with exactly what was entered and add any missing tables.
+                    var options = new DbContextOptionsBuilder<AppDbContext>();
+                    Infrastructure.DatabaseProviderFactory.Configure(options, settings.CanonicalType, settings.BuildConnectionString());
+                    await using var db = new AppDbContext(options.Options);
+                    var schema = await DatabaseSchemaService.EnsureSchemaAsync(db);
+                    if (!schema.Ok)
+                    {
+                        MessageBox.Show(schema.Message, "Database Not Ready", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
+                    readyMessage = schema.Message;
+                }
+
+                DatabaseSettingsStore.Save(settings);
+                // Applied now, so the sync and reports use this database without a restart.
+                DatabaseSettingsStore.ApplyToSession(settings, SessionManager.Instance);
+
+                MessageBox.Show($"Database settings saved.\n\n{readyMessage}", "Database Configuration", MessageBoxButton.OK, MessageBoxImage.Information);
+                _navigationService.NavigateTo(new TallySyncPage(new List<string>(), _navigationService));
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Could not connect with these details, so nothing was saved.\n\n{Describe(ex)}", "Connection Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                SetBusy(false);
+            }
         }
 
         private async void TestConnection_Click(object sender, RoutedEventArgs e)
         {
-            bool isMongo = DbTypeComboBox.Text == "MongoDB"
-                || (DbTypeComboBox.SelectedItem is ComboBoxItem item && item.Content.ToString() == "MongoDB");
+            var settings = ReadForm();
+            var problem = settings.Validate();
+            if (problem != null)
+            {
+                MessageBox.Show(problem, "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
             CollectionsListBox.Items.Clear();
+            SetBusy(true);
 
             try
             {
-                if (isMongo)
+                List<string> names;
+                if (settings.IsMongo)
                 {
-                    var client = new MongoClient(MongoUriBox.Text);
-                    var db = client.GetDatabase("admin");
-                    await db.RunCommandAsync((Command<BsonDocument>)"{ping:1}");
+                    var databaseName = settings.ResolveDatabaseName();
+                    var client = CreateTestMongoClient(settings);
+                    var database = client.GetDatabase(databaseName);
+                    await database.RunCommandAsync((Command<BsonDocument>)"{ping:1}");
+                    CollectionsListBox.Items.Add($"✅ Connected to MongoDB — database \"{databaseName}\"");
 
-                    CollectionsListBox.Items.Add("✅ Connected to MongoDB Successfully");
-
-                    string targetDb = DatabaseBox.Text;
-                    if (string.IsNullOrWhiteSpace(targetDb))
-                    {
-                        targetDb = "acczite_master";
-                    }
-
-                    var targetDatabase = client.GetDatabase(targetDb);
-                    var collections = await targetDatabase.ListCollectionNamesAsync();
-                    var list = Services.MongoService.FilterRelevantCollections(await collections.ToListAsync());
-
-                    if (list.Any())
-                    {
-                        CollectionsListBox.Items.Add($"--- Collections in {targetDb} ---");
-                        foreach (var col in list)
-                        {
-                            CollectionsListBox.Items.Add($"\uD83D\uDCC1 {col}");
-                        }
-                    }
-                    else
-                    {
+                    var cursor = await database.ListCollectionNamesAsync();
+                    names = MongoService.FilterRelevantCollections(await cursor.ToListAsync());
+                    if (names.Count == 0)
                         CollectionsListBox.Items.Add("ℹ No supported accounting, HR, payroll, products, or inventory collections found.");
-                    }
                 }
                 else
                 {
-                    var engine = DbTypeComboBox.Text;
-                    if (engine == "SQL Server")
-                    {
-                        var connStr = $"Server={ServerBox.Text};Database={DatabaseBox.Text};User Id={UsernameBox.Text};Password={PasswordBox.Password};TrustServerCertificate=True;";
-                        using (var conn = new SqlConnection(connStr))
-                        {
-                            await conn.OpenAsync();
-                            var cmd = new SqlCommand("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE'", conn);
-                            var reader = await cmd.ExecuteReaderAsync();
-                            bool hasTables = false;
-                            while (await reader.ReadAsync())
-                            {
-                                CollectionsListBox.Items.Add($"\uD83D\uDCC1 {reader.GetString(0)}");
-                                hasTables = true;
-                            }
-
-                            if (!hasTables)
-                            {
-                                CollectionsListBox.Items.Add("No Tables Found.");
-                            }
-                        }
-                    }
-                    else if (engine == "MySQL")
-                    {
-                        var connStr = $"Server={ServerBox.Text};Port={(string.IsNullOrWhiteSpace(PortBox.Text) ? "3306" : PortBox.Text)};Database={DatabaseBox.Text};Uid={UsernameBox.Text};Pwd={PasswordBox.Password};";
-                        using (var conn = new MySqlConnection(connStr))
-                        {
-                            await conn.OpenAsync();
-                            var cmd = new MySqlCommand("SHOW TABLES", conn);
-                            var reader = await cmd.ExecuteReaderAsync();
-                            bool hasTables = false;
-                            while (await reader.ReadAsync())
-                            {
-                                CollectionsListBox.Items.Add($"\uD83D\uDCC1 {reader.GetString(0)}");
-                                hasTables = true;
-                            }
-
-                            if (!hasTables)
-                            {
-                                CollectionsListBox.Items.Add("No Tables Found.");
-                            }
-                        }
-                    }
-                    else
-                    {
-                        CollectionsListBox.Items.Add("Connection test skipped for " + engine);
-                    }
+                    var (connected, tables, note) = await ListSqlTablesAsync(settings);
+                    names = tables;
+                    CollectionsListBox.Items.Add(connected
+                        ? $"✅ Connected to {settings.CanonicalType} — database \"{settings.Database}\""
+                        : $"✅ Reached {settings.CanonicalType} and signed in");
+                    if (!string.IsNullOrEmpty(note))
+                        CollectionsListBox.Items.Add($"ℹ {note}");
+                    else if (names.Count == 0)
+                        CollectionsListBox.Items.Add("ℹ No tables yet. Save & Continue creates them.");
                 }
 
+                foreach (var name in names)
+                    CollectionsListBox.Items.Add($"📁 {name}");
+
                 CollectionsPanel.Visibility = Visibility.Visible;
-                MessageBox.Show("Connection established successfully! Mappings populated.", "Connection Test", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show("Connection established successfully!", "Connection Test", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             catch (Exception ex)
             {
                 CollectionsPanel.Visibility = Visibility.Collapsed;
-                string msg = ex.Message;
-                if (msg.Contains("mongodb://") || msg.Contains("Server="))
-                {
-                    msg = "Invalid connection details provided.";
-                }
-
-                MessageBox.Show($"Connection failed:\n\n{msg}", "Connection Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show($"Connection failed:\n\n{Describe(ex)}", "Connection Error", MessageBoxButton.OK, MessageBoxImage.Error);
             }
+            finally
+            {
+                SetBusy(false);
+            }
+        }
+
+        /// <summary>
+        /// Lists the tables in the entered database. If the server is reachable and the login
+        /// works but the database does not exist yet, says so instead of failing: Save creates it.
+        /// </summary>
+        private static async Task<(bool Connected, List<string> Tables, string? Note)> ListSqlTablesAsync(DatabaseSettings settings)
+        {
+            var tables = new List<string>();
+            var connectionString = settings.BuildConnectionString();
+
+            if (settings.IsSqlServer)
+            {
+                try
+                {
+                    await using var conn = new SqlConnection(connectionString);
+                    await conn.OpenAsync();
+                    await using var cmd = new SqlCommand("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME", conn);
+                    await using var reader = await cmd.ExecuteReaderAsync();
+                    while (await reader.ReadAsync())
+                        tables.Add(reader.GetString(0));
+                    return (true, tables, null);
+                }
+                catch (SqlException ex) when (ex.Number == 4060) // cannot open database
+                {
+                    var serverOnly = new SqlConnectionStringBuilder(connectionString) { InitialCatalog = "master" };
+                    await using var conn = new SqlConnection(serverOnly.ConnectionString);
+                    await conn.OpenAsync();
+                    return (false, tables, $"Database \"{settings.Database}\" does not exist yet (or this login cannot open it). Save & Continue will try to create it.");
+                }
+            }
+
+            try
+            {
+                await using var conn = new MySqlConnection(connectionString);
+                await conn.OpenAsync();
+                await using var cmd = new MySqlCommand("SHOW TABLES", conn);
+                await using var reader = await cmd.ExecuteReaderAsync();
+                while (await reader.ReadAsync())
+                    tables.Add(reader.GetString(0));
+                return (true, tables, null);
+            }
+            catch (MySqlException ex) when (ex.ErrorCode == MySqlErrorCode.UnknownDatabase)
+            {
+                var serverOnly = new MySqlConnectionStringBuilder(connectionString) { Database = string.Empty };
+                await using var conn = new MySqlConnection(serverOnly.ConnectionString);
+                await conn.OpenAsync();
+                return (false, tables, $"Database \"{settings.Database}\" does not exist yet. Save & Continue will create it.");
+            }
+        }
+
+        private static MongoClient CreateTestMongoClient(DatabaseSettings settings)
+        {
+            var clientSettings = MongoClientSettings.FromConnectionString(settings.BuildConnectionString());
+            clientSettings.ServerSelectionTimeout = MongoTestTimeout;
+            clientSettings.ConnectTimeout = MongoTestTimeout;
+            return new MongoClient(clientSettings);
+        }
+
+        /// <summary>The error text, without echoing a connection string that may hold the password.</summary>
+        private static string Describe(Exception ex)
+        {
+            var message = ex.GetBaseException().Message;
+            if (message.Contains("mongodb://", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("mongodb+srv://", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("Password=", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("Pwd=", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Invalid connection details provided.";
+            }
+
+            return message.Length > 600 ? message[..600] + "…" : message;
         }
     }
 }

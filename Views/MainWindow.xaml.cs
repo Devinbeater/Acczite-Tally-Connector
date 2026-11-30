@@ -362,7 +362,7 @@ namespace Acczite20.Views
         private void NavAdminInventory_Click(object sender, RoutedEventArgs e) => NavigateTo<AdminInventoryPage>("Admin Inventory");
         private void NavSync_Click(object sender, RoutedEventArgs e)
         {
-            if (!System.IO.File.Exists("dbconfig.json"))
+            if (!Acczite20.Services.DatabaseSettingsStore.HasUsableSettings())
             {
                 NavigateTo<DatabaseConnectionPage>("Database Configuration");
                 return;
@@ -399,6 +399,9 @@ namespace Acczite20.Views
             persistenceService?.ClearSession();
 
             Acczite20.Services.SessionManager.Instance.ClearSession();
+            // The database is set per machine, not per login: put it back so the next user's
+            // sync writes to the saved database instead of the in-memory fallback.
+            Acczite20.Services.DatabaseSettingsStore.ApplySavedToSession();
             Hide();
 
             var startupWindow = new StartupWindow();

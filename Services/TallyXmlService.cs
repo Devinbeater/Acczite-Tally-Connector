@@ -17,7 +17,48 @@ namespace Acczite20.Services
         public string? Name { get; set; }
         public string? Guid { get; set; }
         public DateTimeOffset? BooksFrom { get; set; }
+        /// <summary>Highest voucher AlterID in the company ($AltVchId); 0 when Tally does not report it.</summary>
+        public long AltVchId { get; set; }
+        /// <summary>Highest master AlterID in the company ($AltMstId); 0 when Tally does not report it.</summary>
+        public long AltMstId { get; set; }
         public bool IsValid => !string.IsNullOrWhiteSpace(Name) && Name != "None" && Name != "Default Company";
+    }
+
+    /// <summary>The three voucher exports the sync uses, plus a light ID list.</summary>
+    public enum VoucherPass
+    {
+        /// <summary>One row per voucher: ids, date, number, type, flags. No lines.</summary>
+        Headers,
+        /// <summary>Ledger lines with their bills, nested stock lines and tax details.</summary>
+        Ledgers,
+        /// <summary>Stock lines with their ledger (accounting) allocations.</summary>
+        Inventory,
+        /// <summary>Only MASTERID / ALTERID / DATE — used to find deleted vouchers.</summary>
+        IdList
+    }
+
+    /// <summary>Which vouchers to export. Every condition given is applied (AND).</summary>
+    public sealed class VoucherQuery
+    {
+        public DateTimeOffset From { get; init; }
+        public DateTimeOffset To { get; init; }
+        /// <summary>When false, From/To only set Tally's period; vouchers are not filtered by date.</summary>
+        public bool FilterByDate { get; init; } = true;
+        /// <summary>Exact Tally MASTERIDs to return (keep each request to a few dozen).</summary>
+        public IReadOnlyCollection<long>? MasterIds { get; init; }
+        /// <summary>Only vouchers created or altered after this AlterID.</summary>
+        public long? AlterIdAbove { get; init; }
+        /// <summary>Only vouchers whose AlterID is at most this (pages through changes).</summary>
+        public long? AlterIdAtMost { get; init; }
+
+        public override string ToString()
+        {
+            var parts = new List<string> { $"{From:yyyy-MM-dd}→{To:yyyy-MM-dd}" + (FilterByDate ? "" : " (period only)") };
+            if (MasterIds != null) parts.Add($"{MasterIds.Count} ids");
+            if (AlterIdAbove != null) parts.Add($"alterid>{AlterIdAbove}");
+            if (AlterIdAtMost != null) parts.Add($"alterid<={AlterIdAtMost}");
+            return string.Join(", ", parts);
+        }
     }
 
     /// <summary>
@@ -116,18 +157,91 @@ namespace Acczite20.Services
 
         public TallyXmlService(SyncStateMonitor? syncMonitor = null)
         {
-            // Quick check client — 30s is plenty for status probes and small requests.
-            _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-
-            // Export client — with two-pass chunking each request is a fraction of the old
-            // single-pass payload. 10 minutes (600s) is required for massive initial Header fetches.
-            // Fail-fast on hang: a stalled Tally is worse than a retried smaller chunk.
-            _exportHttpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
+            // Timeouts are applied per request (see RequestTimeout), because a Tally on another
+            // machine — a cloud server or a port forwarded from Tally's own cloud — answers far
+            // slower than one on this PC.
+            _httpClient = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+            _exportHttpClient = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
 
             _syncMonitor = syncMonitor;
         }
 
-        private string TallyUrl => $"http://127.0.0.1:{SessionManager.Instance.TallyXmlPort}";
+        private string TallyUrl => BuildTallyEndpoint(SessionManager.Instance.TallyHost, SessionManager.Instance.TallyXmlPort).Url;
+
+        /// <summary>
+        /// Where Tally's XML server is. The host may be a name or IP ("127.0.0.1",
+        /// "10.0.0.5", "tally.example.com") or a full URL for Tally behind a proxy or tunnel
+        /// ("https://tally.example.com", "http://user:pass@host:9000"). Credentials in the URL
+        /// are sent as HTTP Basic authentication, never as part of the address.
+        /// </summary>
+        public static (string Url, string? BasicAuth, bool IsLocal) BuildTallyEndpoint(string? host, int port)
+        {
+            var h = (host ?? string.Empty).Trim();
+            if (h.Length == 0) h = "127.0.0.1";
+
+            if (h.Contains("://", StringComparison.Ordinal) && Uri.TryCreate(h, UriKind.Absolute, out var uri))
+            {
+                string? auth = null;
+                if (!string.IsNullOrEmpty(uri.UserInfo))
+                {
+                    auth = Convert.ToBase64String(Encoding.UTF8.GetBytes(Uri.UnescapeDataString(uri.UserInfo)));
+                }
+                var builder = new UriBuilder(uri) { UserName = string.Empty, Password = string.Empty };
+                // No port in the URL: an http:// address means Tally's own port; https:// stays on 443.
+                if (uri.IsDefaultPort && uri.Scheme == Uri.UriSchemeHttp && !h.Contains($":{uri.Port}", StringComparison.Ordinal))
+                    builder.Port = port;
+                return (builder.Uri.ToString(), auth, IsLoopbackHost(uri.Host));
+            }
+
+            var isIpv6 = h.Count(c => c == ':') > 1 && !h.StartsWith("[", StringComparison.Ordinal);
+            var hostPart = isIpv6 ? $"[{h}]" : h;
+            return ($"http://{hostPart}:{port}/", null, IsLoopbackHost(h));
+        }
+
+        private static bool IsLoopbackHost(string host)
+        {
+            var h = host.Trim('[', ']');
+            return h.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                || h == "127.0.0.1" || h == "::1"
+                || (System.Net.IPAddress.TryParse(h, out var ip) && System.Net.IPAddress.IsLoopback(ip));
+        }
+
+        /// <summary>True when Tally runs on this PC; remote Tally gets longer timeouts.</summary>
+        public static bool IsLocalTally => BuildTallyEndpoint(SessionManager.Instance.TallyHost, SessionManager.Instance.TallyXmlPort).IsLocal;
+
+        private static TimeSpan RequestTimeout(bool export) => (export, IsLocalTally) switch
+        {
+            (false, true) => TimeSpan.FromSeconds(30),
+            (false, false) => TimeSpan.FromSeconds(90),
+            (true, true) => TimeSpan.FromMinutes(3),
+            (true, false) => TimeSpan.FromMinutes(10),
+        };
+
+        private HttpRequestMessage NewTallyRequest(string envelope)
+        {
+            var endpoint = BuildTallyEndpoint(SessionManager.Instance.TallyHost, SessionManager.Instance.TallyXmlPort);
+            var request = new HttpRequestMessage(HttpMethod.Post, endpoint.Url)
+            {
+                Content = new StringContent(envelope, Encoding.UTF8, "application/xml")
+            };
+            if (endpoint.BasicAuth != null)
+                request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", endpoint.BasicAuth);
+            return request;
+        }
+
+        private static void TryWriteDebugFile(string name, string content)
+        {
+            try
+            {
+                var folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "Acczite");
+                System.IO.Directory.CreateDirectory(folder);
+                System.IO.File.WriteAllText(System.IO.Path.Combine(folder, name), content);
+            }
+            catch
+            {
+                // Debug copies only; never let them break a request.
+            }
+        }
 
         // ════════════════════════════════════════════════════
         //  1. DUAL-MODE DETECTION (XML → ODBC fallover)
@@ -151,7 +265,7 @@ namespace Acczite20.Services
             
             try
             {
-                string odbcConnStr = $"Driver={{Tally ODBC Driver64}};Server=localhost;Port={SessionManager.Instance.TallyOdbcPort};Connect Timeout=3;";
+                string odbcConnStr = $"Driver={{Tally ODBC Driver64}};Server={SessionManager.Instance.TallyHost};Port={SessionManager.Instance.TallyOdbcPort};Connect Timeout=3;";
                 using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(3));
                 using var conn = new System.Data.Odbc.OdbcConnection(odbcConnStr);
                 await conn.OpenAsync(cts.Token);
@@ -161,7 +275,7 @@ namespace Acczite20.Services
             catch { }
             try
             {
-                string odbcConnStr32 = $"Driver={{Tally ODBC Driver}};Server=localhost;Port={SessionManager.Instance.TallyOdbcPort};Connect Timeout=3;";
+                string odbcConnStr32 = $"Driver={{Tally ODBC Driver}};Server={SessionManager.Instance.TallyHost};Port={SessionManager.Instance.TallyOdbcPort};Connect Timeout=3;";
                 using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(3));
                 using var conn = new System.Data.Odbc.OdbcConnection(odbcConnStr32);
                 await conn.OpenAsync(cts.Token);
@@ -184,7 +298,11 @@ namespace Acczite20.Services
             catch { return false; }
         }
 
-        public async Task<TallyCompanyInfo> GetActiveCompanyDetailedAsync()
+        /// <summary>
+        /// Every company currently open (loaded) in Tally, with its books-from date and the
+        /// highest voucher/master AlterIDs. Empty when Tally is unreachable or has none open.
+        /// </summary>
+        public async Task<List<TallyCompanyInfo>> GetOpenCompaniesAsync()
         {
             var envelope = @"
 <ENVELOPE>
@@ -192,7 +310,7 @@ namespace Acczite20.Services
     <VERSION>1</VERSION>
     <TALLYREQUEST>Export</TALLYREQUEST>
     <TYPE>Collection</TYPE>
-    <ID>AccziteActiveCompanyDetailed</ID>
+    <ID>AccziteOpenCompanies</ID>
   </HEADER>
   <BODY>
     <DESC>
@@ -201,86 +319,60 @@ namespace Acczite20.Services
       </STATICVARIABLES>
       <TDL>
         <TDLMESSAGE>
-          <COLLECTION NAME=""AccziteActiveCompanyDetailed"" ISMODIFY=""No"">
+          <COLLECTION NAME=""AccziteOpenCompanies"" ISMODIFY=""No"">
             <TYPE>Company</TYPE>
-            <FETCH>NAME, GUID, BOOKSFROM</FETCH>
+            <FETCH>NAME, GUID, BOOKSFROM, STARTINGFROM, ALTVCHID, ALTMSTID</FETCH>
           </COLLECTION>
         </TDLMESSAGE>
       </TDL>
     </DESC>
   </BODY>
 </ENVELOPE>";
-            var info = new TallyCompanyInfo();
-            try
-            {
-                var response = await SendEnvelopeAsync(envelope);
-                if (string.IsNullOrWhiteSpace(response)) return info;
+            var result = new List<TallyCompanyInfo>();
+            var response = await SendEnvelopeAsync(envelope);
+            var doc = TallyValue.LoadXml(response);
+            if (doc == null || TallyValue.LineError(doc) != null) return result;
 
-                var doc = XDocument.Parse(response);
-                var comp = doc.Descendants("COMPANY").FirstOrDefault();
-                if (comp != null)
+            foreach (var comp in doc.Descendants().Where(e => e.Name.LocalName.Equals("COMPANY", StringComparison.OrdinalIgnoreCase)))
+            {
+                var info = new TallyCompanyInfo
                 {
-                    info.Name = comp.Element("NAME")?.Value?.Trim();
-                    info.Guid = comp.Element("GUID")?.Value?.Trim();
-                    var bFrom = comp.Element("BOOKSFROM")?.Value;
-                    if (DateTimeOffset.TryParseExact(bFrom, "yyyyMMdd", null, System.Globalization.DateTimeStyles.None, out var dto))
-                        info.BooksFrom = dto;
-                }
-                
-                // Fallback for Name if ID-based fetch is weird
-                if (string.IsNullOrEmpty(info.Name)) info.Name = ExtractCompanyName(response);
-                
-                return info;
+                    Name = TallyValue.Get(comp, "NAME"),
+                    Guid = TallyValue.Get(comp, "GUID"),
+                    BooksFrom = TallyValue.Date(TallyValue.Get(comp, "BOOKSFROM")) ?? TallyValue.Date(TallyValue.Get(comp, "STARTINGFROM")),
+                    AltVchId = TallyValue.Long(TallyValue.Get(comp, "ALTVCHID")),
+                    AltMstId = TallyValue.Long(TallyValue.Get(comp, "ALTMSTID")),
+                };
+                if (info.IsValid && !result.Any(c => string.Equals(c.Name, info.Name, StringComparison.OrdinalIgnoreCase)))
+                    result.Add(info);
             }
-            catch { return info; }
+            return result;
+        }
+
+        /// <summary>
+        /// The company to sync: the one selected in the app when it is open in Tally, otherwise
+        /// the only open company. Name is empty when several are open and none was selected.
+        /// </summary>
+        public async Task<TallyCompanyInfo> GetActiveCompanyDetailedAsync()
+        {
+            var open = await GetOpenCompaniesAsync();
+            var selected = SessionManager.Instance.TallyCompanyName?.Trim();
+            var match = open.FirstOrDefault(c => string.Equals(c.Name, selected, StringComparison.OrdinalIgnoreCase));
+            if (match != null) return match;
+            if (open.Count == 1) return open[0];
+            return new TallyCompanyInfo();
         }
 
         public async Task<string> GetCurrentCompanyNameAsync()
         {
-            // TallyPrime fix: Use exact TDL Collection instead of the 'Company' report which can throw ""No PARTS"" error
-            var envelope = @"
-<ENVELOPE>
-  <HEADER>
-    <VERSION>1</VERSION>
-    <TALLYREQUEST>Export</TALLYREQUEST>
-    <TYPE>Collection</TYPE>
-    <ID>AccziteActiveCompany</ID>
-  </HEADER>
-  <BODY>
-    <DESC>
-      <STATICVARIABLES>
-        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-      </STATICVARIABLES>
-      <TDL>
-        <TDLMESSAGE>
-          <COLLECTION NAME=""AccziteActiveCompany"" ISMODIFY=""No"">
-            <TYPE>Company</TYPE>
-            <FETCH>NAME</FETCH>
-          </COLLECTION>
-        </TDLMESSAGE>
-      </TDL>
-    </DESC>
-  </BODY>
-</ENVELOPE>";
             try
             {
-                var response = await SendEnvelopeAsync(envelope);
-                var company = ExtractCompanyName(response);
-                if (!IsUnresolvedCompany(company))
-                {
-                    return company!;
-                }
+                var open = await GetOpenCompaniesAsync();
+                if (open.Count == 0) return "None";
 
-                var probeXml = await ExportCollectionByIdAsync("List of Voucher Types");
-                company = ExtractCompanyName(probeXml);
-                if (!IsUnresolvedCompany(company))
-                {
-                    return company!;
-                }
-
-                var masterXml = await ExportCollectionXmlAsync("List of Groups", isCollection: true);
-                company = ExtractCompanyName(masterXml);
-                return IsUnresolvedCompany(company) ? "None" : company!;
+                var selected = SessionManager.Instance.TallyCompanyName?.Trim();
+                var match = open.FirstOrDefault(c => string.Equals(c.Name, selected, StringComparison.OrdinalIgnoreCase));
+                return (match ?? open[0]).Name ?? "None";
             }
             catch { return "None"; }
         }
@@ -291,6 +383,12 @@ namespace Acczite20.Services
         /// The caller should fall back to (today - 2 years) when null is returned.
         /// </summary>
         public async Task<DateTimeOffset?> GetCompanyBooksFromAsync()
+        {
+            var company = await GetActiveCompanyDetailedAsync();
+            return company.BooksFrom;
+        }
+
+        private async Task<DateTimeOffset?> GetCompanyBooksFromLegacyAsync()
         {
             var envelope = @"
 <ENVELOPE>
@@ -711,7 +809,7 @@ namespace Acczite20.Services
             {customTdl ?? collectionTdl}
             {idFilterTdl}
             <SYSTEM TYPE=""Formulae"" NAME=""AccziteDateFilter"">
-               ($Date >= ##SVFROMDATE) AND ($Date <= ##SVTODATE)
+               ($Date &gt;= ##SVFROMDATE) AND ($Date &lt;= ##SVTODATE)
             </SYSTEM>
           </TDLMESSAGE>
         </TDL>
@@ -735,6 +833,112 @@ namespace Acczite20.Services
 </ENVELOPE>";
             }
 
+            return await SendStreamAsync(envelope, $"{collectionOrReport} | from={from} to={to}", ct);
+        }
+
+        /// <summary>
+        /// Exports vouchers for one pass of the sync. Throws <see cref="TallyRequestException"/>
+        /// when Tally cannot be reached or refuses, and OperationCanceledException when the
+        /// caller cancels; never returns a silent empty result for an error.
+        /// The returned lease holds Tally's single request slot until it is disposed, so
+        /// dispose it before starting the next request.
+        /// </summary>
+        public async Task<TallyXmlStreamLease> OpenVoucherCollectionAsync(VoucherPass pass, VoucherQuery query, CancellationToken ct)
+        {
+            var name = pass switch
+            {
+                VoucherPass.Headers => "AccziteVoucherHeaders",
+                VoucherPass.Ledgers => "AccziteVoucherLedgers",
+                VoucherPass.Inventory => "AccziteVoucherInventory",
+                _ => "AccziteVoucherIds",
+            };
+
+            var fetch = pass switch
+            {
+                VoucherPass.Headers => "MASTERID, ALTERID, GUID, DATE, EFFECTIVEDATE, VOUCHERNUMBER, VOUCHERTYPENAME, REFERENCE, NARRATION, PARTYLEDGERNAME, ISCANCELLED, ISOPTIONAL",
+                VoucherPass.Ledgers => "MASTERID, ISCANCELLED, ISOPTIONAL, ALLLEDGERENTRIES.*, ALLLEDGERENTRIES.BILLALLOCATIONS.*, ALLLEDGERENTRIES.INVENTORYALLOCATIONS.*",
+                VoucherPass.Inventory => "MASTERID, ISCANCELLED, ISOPTIONAL, ALLINVENTORYENTRIES.*, ALLINVENTORYENTRIES.ACCOUNTINGALLOCATIONS.*",
+                _ => "MASTERID, ALTERID, DATE",
+            };
+
+            var filters = new StringBuilder();
+            var formulae = new StringBuilder();
+
+            if (query.FilterByDate)
+            {
+                filters.Append("<FILTER>AccziteDateFilter</FILTER>");
+                // '<' and '>' are written as entities: the TDL travels inside XML.
+                formulae.Append(@"
+            <SYSTEM TYPE=""Formulae"" NAME=""AccziteDateFilter"">($Date &gt;= ##SVFROMDATE) AND ($Date &lt;= ##SVTODATE)</SYSTEM>");
+            }
+
+            if (query.MasterIds != null && query.MasterIds.Count > 0)
+            {
+                filters.Append("<FILTER>AccziteIdFilter</FILTER>");
+                var ors = string.Join(" OR ", query.MasterIds.Distinct().Select(id => $"($MasterID = {id})"));
+                formulae.Append($@"
+            <SYSTEM TYPE=""Formulae"" NAME=""AccziteIdFilter"">{ors}</SYSTEM>");
+            }
+
+            if (query.AlterIdAbove.HasValue)
+            {
+                filters.Append("<FILTER>AccziteAlterFilter</FILTER>");
+                formulae.Append($@"
+            <SYSTEM TYPE=""Formulae"" NAME=""AccziteAlterFilter"">$AlterID &gt; {query.AlterIdAbove.Value}</SYSTEM>");
+            }
+
+            if (query.AlterIdAtMost.HasValue)
+            {
+                filters.Append("<FILTER>AccziteAlterCeiling</FILTER>");
+                formulae.Append($@"
+            <SYSTEM TYPE=""Formulae"" NAME=""AccziteAlterCeiling"">$AlterID &lt;= {query.AlterIdAtMost.Value}</SYSTEM>");
+            }
+
+            var from = query.From.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
+            var to = query.To.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
+
+            var envelope = $@"
+<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>{name}</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+        {GetStaticVariablesXml(from, to)}
+        <TDL>
+          <TDLMESSAGE>
+            <COLLECTION NAME=""{name}"" ISMODIFY=""No"">
+              <TYPE>Voucher</TYPE>
+              {filters}
+              <FETCH>{fetch}</FETCH>
+            </COLLECTION>{formulae}
+          </TDLMESSAGE>
+        </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>";
+
+            var lease = await SendStreamAsync(envelope, $"{name} | {query}", ct);
+            if (lease == null)
+            {
+                ct.ThrowIfCancellationRequested();
+                var reason = IsCircuitOpen()
+                    ? $"Tally is paused after repeated errors; retrying in {CircuitCooldownRemaining()}s."
+                    : $"Tally at {TallyUrl} did not answer the {pass} request.";
+                throw new TallyRequestException(reason, transient: true);
+            }
+            return lease;
+        }
+
+        /// <summary>
+        /// Sends one export and returns the response stream. Holds Tally's single request slot
+        /// until the lease is disposed. Returns null when Tally could not be reached.
+        /// </summary>
+        private async Task<TallyXmlStreamLease?> SendStreamAsync(string envelope, string label, CancellationToken ct)
+        {
             if (IsCircuitOpen())
             {
                 _syncMonitor?.AddLog($"Circuit breaker {_circuitState} ({CircuitCooldownRemaining()}s remaining).", "WARNING", "CIRCUIT");
@@ -744,10 +948,19 @@ namespace Acczite20.Services
             bool isProbe = (_circuitState == CircuitState.HalfOpen);
             if (isProbe && !TryBeginProbe()) return null;
 
-            _syncMonitor?.AddLog("Waiting for Tally Gate (stream)...", "DEBUG", "TALLY");
-            await _tallyGate.WaitAsync(ct);
+            try
+            {
+                _syncMonitor?.AddLog("Waiting for Tally Gate (stream)...", "DEBUG", "TALLY");
+                await _tallyGate.WaitAsync(ct);
+            }
+            catch
+            {
+                if (isProbe) _probeInFlight = false;
+                throw;
+            }
 
             HttpResponseMessage? response = null;
+            CancellationTokenSource? timeout = null;
             bool releaseGate = true;
             try
             {
@@ -758,26 +971,28 @@ namespace Acczite20.Services
                     await Task.Delay((int)(adaptiveDelay - msSinceLastRequest), ct);
                 }
 
-                System.IO.File.WriteAllText("tally_request_stream.xml", envelope);
-                _syncMonitor?.AddLog($"[TALLY→] {collectionOrReport} | from={from} to={to} | company={SessionManager.Instance.TallyCompanyName}", "DEBUG", "TALLY");
+                TryWriteDebugFile("tally_request_stream.xml", envelope);
+                _syncMonitor?.AddLog($"[TALLY→] {label} | company={SessionManager.Instance.TallyCompanyName}", "DEBUG", "TALLY");
 
-                using var request = new HttpRequestMessage(HttpMethod.Post, TallyUrl)
-                {
-                    Content = new StringContent(envelope, Encoding.UTF8, "application/xml")
-                };
+                using var request = NewTallyRequest(envelope);
+                timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(RequestTimeout(export: true));
 
-                response = await _exportHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+                response = await _exportHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
 
                 if (!response.IsSuccessStatusCode)
                 {
                     RecordFailureWeighted(1);
+                    _syncMonitor?.AddLog($"Tally answered HTTP {(int)response.StatusCode} for {label}.", "ERROR", "TALLY");
                     return null;
                 }
 
-                var stream = await response.Content.ReadAsStreamAsync(ct);
+                var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
                 RecordSuccess();
 
                 releaseGate = false;
+                var heldResponse = response;
+                var heldTimeout = timeout;
                 return new TallyXmlStreamLease(
                     stream,
                     response.Content.Headers.ContentLength,
@@ -786,11 +1001,18 @@ namespace Acczite20.Services
                         try { await stream.DisposeAsync(); }
                         finally
                         {
-                            response.Dispose();
+                            heldResponse.Dispose();
+                            heldTimeout.Dispose();
                             _lastRequestCompletedAt = DateTime.UtcNow;
                             _tallyGate.Release();
                         }
                     });
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // The caller cancelled: not Tally's fault, so it does not count against Tally.
+                if (isProbe) _probeInFlight = false;
+                throw;
             }
             catch (Exception ex)
             {
@@ -802,6 +1024,7 @@ namespace Acczite20.Services
                 if (releaseGate)
                 {
                     response?.Dispose();
+                    timeout?.Dispose();
                     _lastRequestCompletedAt = DateTime.UtcNow;
                     _tallyGate.Release();
                 }
@@ -928,7 +1151,13 @@ namespace Acczite20.Services
             "List of Groups" => @"
             <COLLECTION NAME=""List of Groups"" ISMODIFY=""No"">
               <TYPE>Group</TYPE>
-              <FETCH>MASTERID, GUID, NAME, PARENT, ALTERID</FETCH>
+              <FETCH>MASTERID, GUID, NAME, PARENT, ALTERID, ISREVENUE, ISDEEMEDPOSITIVE, AFFECTSGROSSPROFIT, ISADDABLE</FETCH>
+            </COLLECTION>",
+
+            "AccziteLedgerMasters" => @"
+            <COLLECTION NAME=""AccziteLedgerMasters"" ISMODIFY=""No"">
+              <TYPE>Ledger</TYPE>
+              <FETCH>MASTERID, GUID, NAME, PARENT, ALTERID, OPENINGBALANCE, MAILINGNAME, EMAIL, INCOMETAXNUMBER, PARTYGSTIN, GSTREGISTRATIONTYPE, LEDSTATENAME, ISBILLWISEON</FETCH>
             </COLLECTION>",
 
             "List of Voucher Types" => @"
@@ -958,7 +1187,7 @@ namespace Acczite20.Services
             "List of Stock Items" => @"
             <COLLECTION NAME=""List of Stock Items"" ISMODIFY=""No"">
               <TYPE>StockItem</TYPE>
-              <FETCH>MASTERID, GUID, NAME, PARENT, ALTERID</FETCH>
+              <FETCH>MASTERID, GUID, NAME, PARENT, ALTERID, BASEUNITS, OPENINGBALANCE, OPENINGVALUE</FETCH>
             </COLLECTION>",
 
             "List of Cost Categories" => @"
@@ -1126,9 +1355,14 @@ namespace Acczite20.Services
         /// <summary>Classifies an exception and records the appropriate failure weight.</summary>
         private void RecordException(Exception ex)
         {
-            if (ex is System.Net.Sockets.SocketException se &&
+            // HttpClient wraps the socket error, so look inside it.
+            var se = ex as System.Net.Sockets.SocketException
+                     ?? ex.InnerException as System.Net.Sockets.SocketException
+                     ?? ex.InnerException?.InnerException as System.Net.Sockets.SocketException;
+            if (se != null &&
                 (se.SocketErrorCode == System.Net.Sockets.SocketError.ConnectionRefused ||
-                 se.SocketErrorCode == System.Net.Sockets.SocketError.HostUnreachable))
+                 se.SocketErrorCode == System.Net.Sockets.SocketError.HostUnreachable ||
+                 se.SocketErrorCode == System.Net.Sockets.SocketError.HostNotFound))
             {
                 // Connection refused = Tally is dead. Open immediately.
                 _syncMonitor?.AddLog($"Tally connection refused — opening circuit immediately.", "ERROR", "CIRCUIT");
@@ -1213,6 +1447,12 @@ namespace Acczite20.Services
         {
             System.Threading.Interlocked.Exchange(ref _extraDelayMs, 0);
             System.Threading.Interlocked.Exchange(ref _consecutiveSlowCount, 0);
+            System.Threading.Interlocked.Exchange(ref _consecutiveFailures, 0);
+            // A caller that has just seen Tally answer (e.g. a connection test) also closes
+            // the circuit, so a Tally that was started a moment ago is usable at once.
+            _circuitState = CircuitState.Closed;
+            _probeInFlight = false;
+            _warmingSuccesses = 0;
             _syncMonitor?.AddLog("Throttle reset — adaptive penalty cleared.", "INFO", "THROTTLE");
         }
 
@@ -1248,9 +1488,7 @@ namespace Acczite20.Services
 
             if (_circuitState == CircuitState.HalfOpen && !TryBeginProbe()) return null;
 
-            try {
-                if (envelope.Length < 5000) System.IO.File.WriteAllText("tally_request.xml", envelope);
-            } catch { }
+            if (envelope.Length < 5000) TryWriteDebugFile("tally_request.xml", envelope);
 
             if (_tallyGate.CurrentCount == 0)
             {
@@ -1264,8 +1502,9 @@ namespace Acczite20.Services
                 if (gap < delay) await Task.Delay((int)(delay - gap));
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                var content  = new StringContent(envelope, Encoding.UTF8, "application/xml");
-                var response = await _httpClient.PostAsync(TallyUrl, content);
+                using var request = NewTallyRequest(envelope);
+                using var timeout = new CancellationTokenSource(RequestTimeout(export: false));
+                var response = await _httpClient.SendAsync(request, timeout.Token);
                 sw.Stop();
                 _lastRequestCompletedAt = DateTime.UtcNow;
 
@@ -1302,9 +1541,7 @@ namespace Acczite20.Services
 
             if (_circuitState == CircuitState.HalfOpen && !TryBeginProbe()) return null;
 
-            try {
-                if (envelope.Length < 5000) System.IO.File.WriteAllText("tally_request.xml", envelope);
-            } catch { }
+            if (envelope.Length < 5000) TryWriteDebugFile("tally_request.xml", envelope);
 
             await _tallyGate.WaitAsync();
             try
@@ -1314,8 +1551,9 @@ namespace Acczite20.Services
                 if (gap < delay) await Task.Delay((int)(delay - gap));
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                var content  = new StringContent(envelope, Encoding.UTF8, "application/xml");
-                var response = await _exportHttpClient.PostAsync(TallyUrl, content);
+                using var request = NewTallyRequest(envelope);
+                using var timeout = new CancellationTokenSource(RequestTimeout(export: true));
+                var response = await _exportHttpClient.SendAsync(request, timeout.Token);
                 sw.Stop();
                 _lastRequestCompletedAt = DateTime.UtcNow;
 
@@ -1472,15 +1710,9 @@ namespace Acczite20.Services
                         ?.Value
                         ?.Trim();
 
-                if (!IsUnresolvedCompany(companyName))
-                {
-                    return companyName;
-                }
-
-                return doc.Descendants()
-                    .Where(x => x.Name.LocalName.Equals("NAME", StringComparison.OrdinalIgnoreCase))
-                    .Select(x => x.Value?.Trim())
-                    .FirstOrDefault(x => !IsUnresolvedCompany(x));
+                // No generic NAME fallback: in other responses the first NAME is a group or
+                // voucher type ("Capital Account", "Attendance"), not the company.
+                return IsUnresolvedCompany(companyName) ? null : companyName;
             }
             catch
             {
@@ -1491,7 +1723,7 @@ namespace Acczite20.Services
         // ── High-level Master Fetchers ──
 
         public async Task<List<TallyMasterDto>> GetGroupsAsync() => await GetMasterCollectionAsync("List of Groups", "GROUP");
-        public async Task<List<TallyMasterDto>> GetLedgersAsync() => await GetMasterCollectionAsync("AccziteLedgerHeaders", "LEDGER");
+        public async Task<List<TallyMasterDto>> GetLedgersAsync() => await GetMasterCollectionAsync("AccziteLedgerMasters", "LEDGER");
         public async Task<List<TallyMasterDto>> GetVoucherTypesAsync() => await GetMasterCollectionAsync("List of Voucher Types", "VOUCHERTYPE");
         public async Task<List<TallyMasterDto>> GetUnitsAsync() => await GetMasterCollectionAsync("List of Units", "UNIT");
         public async Task<List<TallyMasterDto>> GetGodownsAsync() => await GetMasterCollectionAsync("List of Godowns", "GODOWN");
@@ -1500,31 +1732,50 @@ namespace Acczite20.Services
         public async Task<List<TallyMasterDto>> GetCostCategoriesAsync() => await GetMasterCollectionAsync("List of Cost Categories", "COSTCATEGORY");
         public async Task<List<TallyMasterDto>> GetCostCentresAsync() => await GetMasterCollectionAsync("List of Cost Centres", "COSTCENTRE");
 
+        /// <summary>
+        /// Reads one master list. Throws when Tally cannot be reached or refuses, so a failed
+        /// fetch is never mistaken for "no records" (which would also be remembered as done).
+        /// </summary>
         private async Task<List<TallyMasterDto>> GetMasterCollectionAsync(string collectionId, string tagName)
         {
             var xml = await ExportCollectionXmlAsync(collectionId, isCollection: true);
-            if (string.IsNullOrWhiteSpace(xml)) return new List<TallyMasterDto>();
+            if (xml == null)
+                throw new TallyRequestException($"Tally did not return {collectionId}.");
 
-            try
+            var doc = TallyValue.LoadXml(xml)
+                      ?? throw new TallyRequestException($"Tally returned unreadable XML for {collectionId}.");
+            var lineError = TallyValue.LineError(doc);
+            if (lineError != null)
+                throw new TallyRequestException($"Tally refused {collectionId}: {lineError}");
+
+            var result = new List<TallyMasterDto>();
+            foreach (var node in doc.Descendants().Where(x => x.Name.LocalName.Equals(tagName, StringComparison.OrdinalIgnoreCase)))
             {
-                var settings = new System.Xml.XmlReaderSettings { CheckCharacters = false };
-                using var reader = System.Xml.XmlReader.Create(new System.IO.StringReader(xml), settings);
-                var doc = XDocument.Load(reader);
-                return doc.Descendants().Where(x => x.Name.LocalName.Equals(tagName, StringComparison.OrdinalIgnoreCase))
-                    .Select(node => new TallyMasterDto
-                    {
-                        Name = GetTallyValue(node, "NAME"),
-                        Parent = GetTallyValue(node, "PARENT"),
-                        TallyMasterId = node.Element("MASTERID")?.Value 
-                                        ?? node.Attribute("MASTERID")?.Value 
-                                        ?? node.Element("GUID")?.Value 
-                                        ?? node.Attribute("GUID")?.Value
-                                        ?? GetTallyValue(node, "NAME"),
-                        TallyAlterId = long.TryParse(node.Element("ALTERID")?.Value ?? node.Attribute("ALTERID")?.Value, out var aid) ? aid : 0,
-                        Properties = node.Elements().ToDictionary(e => e.Name.LocalName, e => e.Value)
-                    }).ToList();
+                var name = TallyValue.Get(node, "NAME");
+                if (name.Length == 0) continue;
+
+                var masterId = TallyValue.Get(node, "MASTERID");
+                var guid = TallyValue.Get(node, "GUID");
+
+                // Repeated child elements are allowed in Tally XML; keep the first of each.
+                var properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var child in node.Elements())
+                {
+                    if (!child.HasElements && !properties.ContainsKey(child.Name.LocalName))
+                        properties[child.Name.LocalName] = TallyValue.Clean(child.Value);
+                }
+
+                result.Add(new TallyMasterDto
+                {
+                    Name = name,
+                    Parent = TallyValue.Parent(TallyValue.Get(node, "PARENT")),
+                    // GUID is unique across companies; MASTERID only within one company.
+                    TallyMasterId = guid.Length > 0 ? guid : (masterId.Length > 0 ? masterId : name),
+                    TallyAlterId = TallyValue.Long(TallyValue.Get(node, "ALTERID")),
+                    Properties = properties
+                });
             }
-            catch { return new List<TallyMasterDto>(); }
+            return result;
         }
 
         private static string GetTallyValue(XElement node, string tag)

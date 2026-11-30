@@ -131,8 +131,8 @@ namespace Acczite20.Views.Pages
             // Auto-load Tally collections
             await LoadTallyCollections();
 
-            // Auto-load DB collections if config exists
-            if (File.Exists("dbconfig.json"))
+            // Auto-load DB collections if a database is configured
+            if (DatabaseSettingsStore.HasUsableSettings())
             {
                 await LoadDbCollectionsInternal();
             }
@@ -168,28 +168,19 @@ namespace Acczite20.Views.Pages
 
             try
             {
-                if (!File.Exists("dbconfig.json"))
+                var settings = DatabaseSettingsStore.Load();
+                if (settings == null || settings.Validate() != null)
                 {
                     _allDbCollections.Add("No database configured. Go to Settings.");
                     ApplyDbFilter();
                     return;
                 }
 
-                var json = File.ReadAllText("dbconfig.json");
-                var config = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
-                if (config == null) return;
+                var dbType = settings.CanonicalType;
 
-                var dbType = config.ContainsKey("DbType") ? config["DbType"] : "";
-
-                if (dbType == "MongoDB")
+                if (dbType == DatabaseSettings.MongoDb)
                 {
                     DbPanelHeader.Text = "MongoDB Connection";
-                    if (!config.TryGetValue("MongoUri", out string? uri) || string.IsNullOrWhiteSpace(uri))
-                    {
-                        _allDbCollections.Add("🔴 No MongoDB connection configured.");
-                        ApplyDbFilter();
-                        return;
-                    }
 
                     var serviceProvider = ((App)Application.Current).ServiceProvider;
                     var mongoService = serviceProvider.GetRequiredService<MongoService>();
@@ -212,14 +203,10 @@ namespace Acczite20.Views.Pages
                         _allDbCollections.Add("ℹ No supported accounting, HR, payroll, products, or inventory collections found.");
                     }
                 }
-                else if (dbType == "SQL Server")
+                else if (dbType == DatabaseSettings.SqlServer)
                 {
                     DbPanelHeader.Text = "SQL Server Tables";
-                    var server = config.ContainsKey("Server") ? config["Server"] : "";
-                    var database = config.ContainsKey("Database") ? config["Database"] : "";
-                    var username = config.ContainsKey("Username") ? config["Username"] : "";
-                    var password = config.ContainsKey("Password") ? config["Password"] : "";
-                    var connStr = $"Server={server};Database={database};User Id={username};Password={password};TrustServerCertificate=True;";
+                    var connStr = settings.BuildConnectionString();
 
                     using var conn = new Microsoft.Data.SqlClient.SqlConnection(connStr);
                     await conn.OpenAsync();
@@ -228,15 +215,10 @@ namespace Acczite20.Views.Pages
                     while (await reader.ReadAsync())
                         _allDbCollections.Add($"📁 {reader.GetString(0)}");
                 }
-                else if (dbType == "MySQL")
+                else if (dbType == DatabaseSettings.MySql)
                 {
                     DbPanelHeader.Text = "MySQL Tables";
-                    var server = config.ContainsKey("Server") ? config["Server"] : "";
-                    var port = config.ContainsKey("Port") ? config["Port"] : "3306";
-                    var database = config.ContainsKey("Database") ? config["Database"] : "";
-                    var username = config.ContainsKey("Username") ? config["Username"] : "";
-                    var password = config.ContainsKey("Password") ? config["Password"] : "";
-                    var connStr = $"Server={server};Port={port};Database={database};Uid={username};Pwd={password};";
+                    var connStr = settings.BuildConnectionString();
 
                     using var conn = new MySqlConnector.MySqlConnection(connStr);
                     await conn.OpenAsync();

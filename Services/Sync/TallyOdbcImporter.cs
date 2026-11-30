@@ -31,7 +31,7 @@ namespace Acczite20.Services.Sync
 
         private string GetOdbcConnectionString()
         {
-            return $"Driver={{Tally ODBC Driver64}};Server=localhost;Port={SessionManager.Instance.TallyOdbcPort};";
+            return $"Driver={{Tally ODBC Driver64}};Server={SessionManager.Instance.TallyHost};Port={SessionManager.Instance.TallyOdbcPort};";
         }
 
         public async Task ImportStockItemsAsync(Guid orgId, CancellationToken ct)

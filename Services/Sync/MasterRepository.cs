@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Acczite20.Data;
@@ -10,6 +11,13 @@ using MongoDB.Bson;
 
 namespace Acczite20.Services.Sync
 {
+    /// <summary>
+    /// Saves masters. An incoming master updates the existing row with the same Tally id
+    /// (or, for rows saved before ids were stored, the same name); only the fields that come
+    /// from Tally are copied, so the row's own id and creation time are kept. Masters that are
+    /// no longer in Tally are marked IsPresentInTally = false, not deleted: old vouchers still
+    /// point at them.
+    /// </summary>
     public class MasterRepository : IMasterRepository
     {
         private readonly AppDbContext _context;
@@ -21,45 +29,68 @@ namespace Acczite20.Services.Sync
             _projector = projector;
         }
 
-        public async Task UpsertGroupsAsync(Guid orgId, IEnumerable<AccountingGroup> groups, CancellationToken ct)
-        {
-            await UpsertInternalAsync(orgId, groups, _context.AccountingGroups, "accountinggroups", ct);
-        }
+        public Task UpsertGroupsAsync(Guid orgId, IEnumerable<AccountingGroup> groups, CancellationToken ct) =>
+            UpsertInternalAsync(orgId, groups, _context.AccountingGroups, "accountinggroups", g => g.TallyMasterId, g => g.Name, (e, n) =>
+            {
+                e.Name = n.Name; e.Parent = n.Parent; e.NatureOfGroup = n.NatureOfGroup; e.IsPrimary = n.IsPrimary;
+                e.AffectsGrossProfit = n.AffectsGrossProfit; e.IsAddable = n.IsAddable; e.TallyMasterId = n.TallyMasterId;
+            }, ct);
 
-        public async Task UpsertLedgersAsync(Guid orgId, IEnumerable<Ledger> ledgers, CancellationToken ct)
-        {
-            await UpsertInternalAsync(orgId, ledgers, _context.Ledgers, "ledgers", ct);
-        }
+        public Task UpsertLedgersAsync(Guid orgId, IEnumerable<Ledger> ledgers, CancellationToken ct) =>
+            UpsertInternalAsync(orgId, ledgers, _context.Ledgers, "ledgers", l => l.TallyMasterId, l => l.Name, (e, n) =>
+            {
+                e.Name = n.Name; e.ParentGroup = n.ParentGroup; e.OpeningBalance = n.OpeningBalance; e.TallyMasterId = n.TallyMasterId;
+                e.MailingName = n.MailingName; e.Email = n.Email; e.PAN = n.PAN; e.GSTIN = n.GSTIN;
+                e.GSTRegistrationType = n.GSTRegistrationType; e.State = n.State; e.IsBillWise = n.IsBillWise;
+            }, ct);
 
-        public async Task UpsertVoucherTypesAsync(Guid orgId, IEnumerable<VoucherType> types, CancellationToken ct)
-        {
-            await UpsertInternalAsync(orgId, types, _context.VoucherTypes, "vouchertypes", ct);
-        }
+        public Task UpsertVoucherTypesAsync(Guid orgId, IEnumerable<VoucherType> types, CancellationToken ct) =>
+            UpsertInternalAsync(orgId, types, _context.VoucherTypes, "vouchertypes", t => t.TallyMasterId, t => t.Name, (e, n) =>
+            {
+                e.Name = n.Name; e.Category = n.Category; e.TallyMasterId = n.TallyMasterId;
+            }, ct);
 
-        public async Task UpsertUnitsAsync(Guid orgId, IEnumerable<Unit> units, CancellationToken ct)
-        {
-            await UpsertInternalAsync(orgId, units, _context.Units, "units", ct);
-        }
+        public Task UpsertUnitsAsync(Guid orgId, IEnumerable<Unit> units, CancellationToken ct) =>
+            UpsertInternalAsync(orgId, units, _context.Units, "units", u => u.TallyMasterId, u => u.Name, (e, n) =>
+            {
+                e.Name = n.Name; e.TallyMasterId = n.TallyMasterId;
+            }, ct);
 
-        public async Task UpsertGodownsAsync(Guid orgId, IEnumerable<Godown> godowns, CancellationToken ct)
-        {
-            await UpsertInternalAsync(orgId, godowns, _context.Godowns, "godowns", ct);
-        }
+        public Task UpsertGodownsAsync(Guid orgId, IEnumerable<Godown> godowns, CancellationToken ct) =>
+            UpsertInternalAsync(orgId, godowns, _context.Godowns, "godowns", g => g.TallyMasterId, g => g.Name, (e, n) =>
+            {
+                e.Name = n.Name; e.Parent = n.Parent; e.TallyMasterId = n.TallyMasterId;
+            }, ct);
 
-        public async Task UpsertStockGroupsAsync(Guid orgId, IEnumerable<StockGroup> groups, CancellationToken ct)
-        {
-            await UpsertInternalAsync(orgId, groups, _context.StockGroups, "stockgroups", ct);
-        }
+        public Task UpsertStockGroupsAsync(Guid orgId, IEnumerable<StockGroup> groups, CancellationToken ct) =>
+            UpsertInternalAsync(orgId, groups, _context.StockGroups, "stockgroups", g => g.TallyMasterId, g => g.Name, (e, n) =>
+            {
+                e.Name = n.Name; e.Parent = n.Parent; e.TallyMasterId = n.TallyMasterId;
+            }, ct);
 
-        public async Task UpsertStockItemsAsync(Guid orgId, IEnumerable<StockItem> items, CancellationToken ct)
-        {
-            await UpsertInternalAsync(orgId, items, _context.StockItems, "stockitems", ct);
-        }
+        public Task UpsertStockItemsAsync(Guid orgId, IEnumerable<StockItem> items, CancellationToken ct) =>
+            UpsertInternalAsync(orgId, items, _context.StockItems, "stockitems", i => i.TallyMasterId, i => i.Name, (e, n) =>
+            {
+                e.Name = n.Name; e.StockGroup = n.StockGroup; e.BaseUnit = n.BaseUnit; e.OpeningBalance = n.OpeningBalance;
+                e.TallyMasterId = n.TallyMasterId;
+            }, ct);
+
+        public Task UpsertCostCategoriesAsync(Guid orgId, IEnumerable<CostCategory> categories, CancellationToken ct) =>
+            UpsertInternalAsync(orgId, categories, _context.CostCategories, "costcategories", c => c.TallyMasterId, c => c.Name, (e, n) =>
+            {
+                e.Name = n.Name; e.TallyMasterId = n.TallyMasterId;
+            }, ct);
+
+        public Task UpsertCostCentresAsync(Guid orgId, IEnumerable<CostCentre> centres, CancellationToken ct) =>
+            UpsertInternalAsync(orgId, centres, _context.CostCentres, "costcentres", c => c.TallyMasterId, c => c.Name, (e, n) =>
+            {
+                e.Name = n.Name; e.CategoryName = n.CategoryName; e.TallyMasterId = n.TallyMasterId;
+            }, ct);
 
         // --- Metadata Helpers ---
         public async Task<HashSet<string>> GetAccountingGroupNamesAsync(Guid orgId)
         {
-            var names = await _context.AccountingGroups
+            var names = await _context.AccountingGroups.IgnoreQueryFilters()
                 .Where(g => g.OrganizationId == orgId && !g.IsDeleted)
                 .Select(g => g.Name)
                 .ToListAsync();
@@ -68,7 +99,7 @@ namespace Acczite20.Services.Sync
 
         public async Task<HashSet<string>> GetUnitNamesAsync(Guid orgId)
         {
-            var names = await _context.Units
+            var names = await _context.Units.IgnoreQueryFilters()
                 .Where(u => u.OrganizationId == orgId && !u.IsDeleted)
                 .Select(u => u.Name)
                 .ToListAsync();
@@ -77,104 +108,132 @@ namespace Acczite20.Services.Sync
 
         public async Task<HashSet<string>> GetStockGroupNamesAsync(Guid orgId)
         {
-            var names = await _context.StockGroups
+            var names = await _context.StockGroups.IgnoreQueryFilters()
                 .Where(g => g.OrganizationId == orgId && !g.IsDeleted)
                 .Select(g => g.Name)
                 .ToListAsync();
             return new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
         }
 
-        // --- Core Upsert Logic ---
+        // --- Core upsert ---
         private async Task UpsertInternalAsync<T>(
-            Guid orgId, 
-            IEnumerable<T> entities, 
-            DbSet<T> dbSet, 
+            Guid orgId,
+            IEnumerable<T> incoming,
+            DbSet<T> dbSet,
             string mongoCollection,
+            Func<T, string?> tallyId,
+            Func<T, string> name,
+            Action<T, T> copyFromTally,
             CancellationToken ct) where T : BaseEntity
         {
-            var list = entities.ToList();
-            if (!list.Any()) return;
+            var list = incoming.ToList();
+            if (list.Count == 0) return;
 
-            var existingEntities = await dbSet
-                .Where(x => x.OrganizationId == orgId)
-                .ToListAsync(ct);
-
-            var existingByTallyId = existingEntities
-                .Select(entity => new { Entity = entity, TallyId = GetTallyId(entity) })
-                .Where(x => !string.IsNullOrWhiteSpace(x.TallyId))
-                .GroupBy(x => x.TallyId!, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => g.First().Entity, StringComparer.OrdinalIgnoreCase);
-
-            // 1. SQL Upsert
-            foreach (var entity in list)
+            var existing = await dbSet.IgnoreQueryFilters().Where(x => x.OrganizationId == orgId).ToListAsync(ct);
+            var byTallyId = new Dictionary<string, T>(StringComparer.OrdinalIgnoreCase);
+            var byName = new Dictionary<string, T>(StringComparer.OrdinalIgnoreCase);
+            foreach (var row in existing.OrderByDescending(r => r.UpdatedAt))
             {
-                entity.OrganizationId = orgId;
-                entity.UpdatedAt = DateTimeOffset.UtcNow;
-                
-                // Assuming TallyMasterId is available on the entity (or Name as fallback)
-                string? tallyId = GetTallyId(entity);
-                T? existing = null;
+                var id = tallyId(row);
+                if (!string.IsNullOrWhiteSpace(id)) byTallyId.TryAdd(id, row);
+                var n = name(row);
+                if (!string.IsNullOrWhiteSpace(n)) byName.TryAdd(n, row);
+            }
 
-                if (!string.IsNullOrWhiteSpace(tallyId))
-                {
-                    existingByTallyId.TryGetValue(tallyId, out existing);
-                }
+            var now = DateTimeOffset.UtcNow;
+            var seen = new HashSet<T>();
+            var saved = new List<T>(list.Count);
 
-                if (existing != null)
+            foreach (var item in list)
+            {
+                var id = tallyId(item);
+                T? row = null;
+                if (!string.IsNullOrWhiteSpace(id)) byTallyId.TryGetValue(id, out row);
+                if (row == null) byName.TryGetValue(name(item), out row);
+
+                if (row != null && seen.Contains(row)) continue; // the same master twice in one list
+
+                if (row == null)
                 {
-                    _context.Entry(existing).CurrentValues.SetValues(entity);
-                    existing.UpdatedAt = DateTimeOffset.UtcNow;
+                    item.Id = Guid.NewGuid();
+                    item.OrganizationId = orgId;
+                    item.CreatedAt = now;
+                    item.UpdatedAt = now;
+                    item.IsActive = true;
+                    item.IsDeleted = false;
+                    item.IsPresentInTally = true;
+                    dbSet.Add(item);
+                    row = item;
                 }
                 else
                 {
-                    entity.Id = Guid.NewGuid();
-                    entity.CreatedAt = DateTimeOffset.UtcNow;
-                    dbSet.Add(entity);
-
-                    if (!string.IsNullOrWhiteSpace(tallyId))
-                    {
-                        existingByTallyId[tallyId] = entity;
-                    }
+                    copyFromTally(row, item);
+                    row.TallyAlterId = item.TallyAlterId;
+                    row.IsDeleted = false;
+                    row.IsPresentInTally = true;
+                    row.UpdatedAt = now;
                 }
+
+                seen.Add(row);
+                saved.Add(row);
+                if (!string.IsNullOrWhiteSpace(id)) byTallyId[id] = row;
+            }
+
+            // Masters that Tally no longer has: keep them (vouchers point at them) but mark them.
+            foreach (var row in existing.Where(r => !seen.Contains(r) && r.IsPresentInTally))
+            {
+                row.IsPresentInTally = false;
+                row.UpdatedAt = now;
             }
 
             await _context.SaveChangesAsync(ct);
 
-            // 2. Decoupled Mongo Projection
-            foreach (var entity in list)
-            {
-                var bson = ToBsonDocument(entity);
-                _projector.Project(mongoCollection, bson);
-            }
+            foreach (var row in saved)
+                _projector.Project(mongoCollection, ToBsonDocument(row));
         }
 
-        private string? GetTallyId(object entity)
-        {
-            var prop = entity.GetType().GetProperty("TallyMasterId") ?? entity.GetType().GetProperty("Name");
-            return prop?.GetValue(entity)?.ToString();
-        }
-
-        private BsonDocument ToBsonDocument(object entity)
+        /// <summary>
+        /// The Mongo copy of a master: camelCase fields ("name", "parentGroup", "openingBalance")
+        /// with real numbers, booleans and dates; "TallyMasterId" is the upsert key.
+        /// </summary>
+        private static BsonDocument ToBsonDocument(object entity)
         {
             var doc = new BsonDocument();
-            foreach (var prop in entity.GetType().GetProperty("TallyMasterId") != null ? entity.GetType().GetProperties() : entity.GetType().GetProperties())
+            foreach (var prop in entity.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
             {
-                var val = prop.GetValue(entity);
-                if (val != null)
+                if (!prop.CanRead || prop.GetIndexParameters().Length > 0) continue;
+                var value = prop.GetValue(entity);
+                var key = prop.Name == "TallyMasterId" ? "TallyMasterId" : CamelCase(prop.Name);
+
+                BsonValue? bson = value switch
                 {
-                    if (val is Guid g) doc[prop.Name] = g.ToString();
-                    else if (val is DateTimeOffset dto) doc[prop.Name] = dto.ToString("O");
-                    else doc[prop.Name] = val.ToString();
-                }
+                    null => null,
+                    string s => s,
+                    bool b => b,
+                    int i => i,
+                    long l => l,
+                    decimal d => (double)d,
+                    double db => db,
+                    Guid g => g.ToString(),
+                    DateTimeOffset dto => dto.UtcDateTime,
+                    DateTime dt => dt.ToUniversalTime(),
+                    Enum e => e.ToString(),
+                    _ => null // navigation properties and collections are not copied
+                };
+                if (bson != null) doc[key] = bson;
             }
             return doc;
         }
 
-        // Specific overrides for CostCategory and CostCentre due to type mismatch in previous placeholder
-        public async Task UpsertCostCategoriesAsync(Guid orgId, IEnumerable<CostCategory> categories, CancellationToken ct) => 
-            await UpsertInternalAsync(orgId, categories, _context.CostCategories, "costcategories", ct);
-
-        public async Task UpsertCostCentresAsync(Guid orgId, IEnumerable<CostCentre> centres, CancellationToken ct) => 
-            await UpsertInternalAsync(orgId, centres, _context.CostCentres, "costcentres", ct);
+        /// <summary>"Name" → "name", "GSTIN" → "gstin", "GSTRegistrationType" → "gstRegistrationType".</summary>
+        private static string CamelCase(string name)
+        {
+            var upper = 0;
+            while (upper < name.Length && char.IsUpper(name[upper])) upper++;
+            if (upper == 0) return name;
+            if (upper == name.Length) return name.ToLowerInvariant();
+            var lead = upper > 1 ? upper - 1 : 1; // keep the capital that starts the next word
+            return name[..lead].ToLowerInvariant() + name[lead..];
+        }
     }
 }

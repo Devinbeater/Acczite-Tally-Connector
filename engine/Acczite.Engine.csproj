@@ -1,0 +1,52 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!--
+    Headless host for the Acczite sync engine and business services.
+    It compiles the same source files as the WPF app (linked below, minus the WPF-only ones)
+    and exposes them over a token-protected loopback HTTP API for the Electron UI in ../desktop.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Acczite.Engine</RootNamespace>
+    <AssemblyName>Acczite.Engine</AssemblyName>
+    <DefineConstants>$(DefineConstants);HEADLESS</DefineConstants>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Core\**\*.cs" LinkBase="Shared\Core" />
+    <Compile Include="..\Data\**\*.cs" LinkBase="Shared\Data" />
+    <Compile Include="..\Infrastructure\**\*.cs" LinkBase="Shared\Infrastructure" />
+    <Compile Include="..\Models\**\*.cs" LinkBase="Shared\Models" />
+    <Compile Include="..\MongoDocuments\**\*.cs" LinkBase="Shared\MongoDocuments" />
+    <Compile Include="..\Services\**\*.cs" LinkBase="Shared\Services" />
+
+    <!-- WPF-only helpers that have no place in a headless process -->
+    <Compile Remove="..\Services\Navigation\**" />
+    <Compile Remove="..\Services\Commands\**" />
+    <Compile Remove="..\Services\RelayCommand.cs" />
+    <Compile Remove="..\Services\TallyIntegrationService.cs" />
+    <Compile Remove="..\Services\Sync\TallyMasterSyncService_cleaned.cs" />
+    <Compile Remove="..\Services\Sync\TallyMasterSyncService_fixed.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BCrypt.Net-Next" Version="4.1.0" />
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.0" />
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="6.0.2" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="8.0.13" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="8.0.13" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="8.0.13" />
+    <PackageReference Include="MongoDB.Driver" Version="3.7.0" />
+    <PackageReference Include="MySqlConnector" Version="2.4.0" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="Pomelo.EntityFrameworkCore.MySql" Version="8.0.3" />
+    <PackageReference Include="System.Data.Odbc" Version="8.0.1" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  </ItemGroup>
+
+</Project>

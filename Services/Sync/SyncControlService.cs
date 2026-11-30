@@ -27,8 +27,12 @@ namespace Acczite20.Services.Sync
             {
                 var state = GetState(orgId);
 
-                // Permissive re-entry for SAME execution chain
-                if (state.Status == SyncLifecycle.Starting || state.Status == SyncLifecycle.Running)
+                // Permissive re-entry for SAME execution chain. A paused or stopping run still
+                // owns the organisation: starting a second one beside it would interleave writes.
+                if (state.CurrentRunId != null &&
+                    (state.Status == SyncLifecycle.Starting || state.Status == SyncLifecycle.Running ||
+                     state.Status == SyncLifecycle.Paused || state.Status == SyncLifecycle.Pausing ||
+                     state.Status == SyncLifecycle.Stopping))
                 {
                     if (state.CurrentRunId == runId) return true;
                     return false; // REAL conflict
@@ -37,6 +41,10 @@ namespace Acczite20.Services.Sync
                 state.Cts?.Cancel();
                 state.Cts = new CancellationTokenSource();
 
+                // A run that was paused and then cancelled left the pause gate taken; open it,
+                // or every later run would wait at the first pause check forever.
+                if (state.PauseGate.CurrentCount == 0)
+                    state.PauseGate.Release();
                 state.IsPaused = false;
                 state.Status = SyncLifecycle.Starting;
                 state.Owner = owner;
@@ -92,6 +100,9 @@ namespace Acczite20.Services.Sync
                     state.Status = finalStatus;
                     state.CurrentRunId = null;
                     state.CurrentPhase = finalStatus == SyncLifecycle.Completed ? "Idle" : $"Terminated ({finalStatus})";
+                    if (state.PauseGate.CurrentCount == 0)
+                        state.PauseGate.Release();
+                    state.IsPaused = false;
                 }
             }
         }
@@ -127,13 +138,34 @@ namespace Acczite20.Services.Sync
         {
             var state = GetState(orgId);
 
-            state.Status = SyncLifecycle.Stopping;
+            if (state.CurrentRunId != null)
+                state.Status = SyncLifecycle.Stopping;
             state.Cts.Cancel();
+
+            // A paused run is waiting on the gate; let it wake up and see the cancellation.
+            if (state.IsPaused && state.PauseGate.CurrentCount == 0)
+            {
+                state.PauseGate.Release();
+                state.IsPaused = false;
+            }
         }
 
         public SyncLifecycle GetStatus(Guid orgId)
         {
             return GetState(orgId).Status;
+        }
+    }
+
+    public static class SyncControlExtensions
+    {
+        /// <summary>
+        /// Records that the run is still moving (a window or batch finished), so the
+        /// watchdog does not take a long stretch of empty history for a stalled sync.
+        /// </summary>
+        public static void BumpProgress(this ISyncControlService control, Guid orgId, Guid runId, string stage)
+        {
+            var state = control.GetState(orgId);
+            control.UpdateHeartbeat(orgId, runId, stage, state.LastProgressCount + 1);
         }
     }
 }

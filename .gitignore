@@ -13,3 +13,9 @@ tallyconfig.json
 *.dll
 *.pdb
 *.nupkg
+
+# Electron UI and headless engine build output
+desktop/node_modules/
+desktop/out/
+desktop/dist/
+engine/publish/

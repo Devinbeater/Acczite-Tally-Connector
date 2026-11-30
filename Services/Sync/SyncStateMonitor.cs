@@ -39,6 +39,7 @@ namespace Acczite20.Services.Sync
 
     public class EntitySyncStatus
     {
+#if !HEADLESS
         private static readonly System.Windows.Media.SolidColorBrush SuccessBrush;
 
         static EntitySyncStatus()
@@ -47,6 +48,7 @@ namespace Acczite20.Services.Sync
                 System.Windows.Media.Color.FromRgb(16, 185, 129));
             SuccessBrush.Freeze();
         }
+#endif
 
         public string EntityName { get; set; } = string.Empty;
         public DateTime? LastSync { get; set; }
@@ -54,6 +56,7 @@ namespace Acczite20.Services.Sync
         public string SyncStatus { get; set; } = "IDLE";
 
         public string StatusText => SyncStatus;
+#if !HEADLESS
         public System.Windows.Media.Brush StatusColor => SyncStatus switch
         {
             "RUNNING" => System.Windows.Media.Brushes.DeepSkyBlue,
@@ -61,6 +64,7 @@ namespace Acczite20.Services.Sync
             "ERROR"   => System.Windows.Media.Brushes.Red,
             _         => System.Windows.Media.Brushes.Gray
         };
+#endif
     }
 
     public class SyncStateMonitor : INotifyPropertyChanged
@@ -395,6 +399,39 @@ namespace Acczite20.Services.Sync
             IsProgressIndeterminate = isIndeterminate;
         }
 
+#if HEADLESS
+        // Headless engine: no UI dispatcher. Logs are guarded by a lock and pushed to subscribers.
+        private readonly object _logLock = new();
+        public event Action<SyncLogViewModel>? LogAdded;
+
+        public void AddLog(string message, string level = "INFO", string module = "SYSTEM")
+        {
+            var entry = new SyncLogViewModel { Message = message, Level = level, Module = module };
+            lock (_logLock)
+            {
+                Logs.Add(entry);
+                if (Logs.Count > 1000) Logs.RemoveAt(0);
+            }
+            try { LogAdded?.Invoke(entry); } catch { }
+        }
+
+        public List<SyncLogViewModel> SnapshotLogs()
+        {
+            lock (_logLock) { return Logs.ToList(); }
+        }
+
+        public void Reset()
+        {
+            lock (_logLock) { Logs.Clear(); }
+            Status = SyncStatus.Idle;
+            TotalRecordsSynced = 0;
+            FetchedCount = 0;
+            SavedCount = 0;
+            SkippedCount = 0;
+            ProgressPercent = 0;
+            FailureReason = string.Empty;
+        }
+#else
         public void AddLog(string message, string level = "INFO", string module = "SYSTEM")
         {
             var app = System.Windows.Application.Current;
@@ -425,6 +462,8 @@ namespace Acczite20.Services.Sync
                 FailureReason = string.Empty;
             });
         }
+
+#endif
 
         public void RecordInsertedBatch(int vCount, int lCount, int iCount, int bCount, double elapsedSeconds)
         {

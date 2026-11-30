@@ -73,51 +73,8 @@ namespace Acczite20
             
             services.AddSingleton<SessionManager>(sp => SessionManager.Instance);
 
-            services.AddSingleton<IMongoClient>(sp =>
-            {
-                // Default to localhost — MongoClient is lazy, won't error if Mongo isn't running.
-                // Empty string would throw MongoConfigurationException on construction (breaks MySQL-only users).
-                string mongoUri = "mongodb://root:wcOxy2nU4OZXA6Ze5RFp03NSL4bifE7VBRe2AkYLC2zq50olDxW8tqxErINBY9go@72.62.74.72:27017/test?authSource=admin";
-                if (System.IO.File.Exists("dbconfig.json"))
-                {
-                    try
-                    {
-                        var json = System.IO.File.ReadAllText("dbconfig.json");
-                        var config = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(json);
-                        if (config != null && config.TryGetValue("MongoUri", out string? uri) && !string.IsNullOrWhiteSpace(uri))
-                        {
-                            mongoUri = uri;
-                        }
-                    }
-                    catch (Exception ex) { LogBreadcrumb($"App: Failed to read dbconfig.json for MongoUri: {ex.Message}"); }
-                }
-
-                var client = new MongoClient(mongoUri);
-                try 
-                {
-                    var dbs = client.ListDatabaseNames().ToList();
-                    LogBreadcrumb($"App: Connected to REMOTE Mongo (72.62...). Available DBs: {string.Join(", ", dbs)}");
-
-                    try 
-                    {
-                        var localClient = new MongoClient("mongodb://localhost:27017");
-                        var localDbs = localClient.ListDatabaseNames().ToList();
-                        LogBreadcrumb($"App: Connected to LOCAL Mongo. Available DBs: {string.Join(", ", localDbs)}");
-                        
-                        if (localDbs.Contains("acczite"))
-                        {
-                            var adb = localClient.GetDatabase("acczite");
-                            var itemsCount = adb.GetCollection<BsonDocument>("stockitems").CountDocuments(new BsonDocument());
-                            var orgsCount = adb.GetCollection<BsonDocument>("organizations").CountDocuments(new BsonDocument());
-                            LogBreadcrumb($"App: Local 'acczite' has {itemsCount} stockitems and {orgsCount} organizations");
-                        }
-                    }
-                    catch { LogBreadcrumb("App: No LOCAL Mongo found"); }
-                }
-                catch (Exception ex) { LogBreadcrumb($"App: Mongo DB List Error: {ex.Message}"); }
-                return client;
-            });
-
+            // MongoDB is used only when the user saved a MongoDB connection; there is no built-in server.
+            services.AddSingleton<MongoClientProvider>();
             services.AddSingleton<MongoService>();
             services.AddSingleton<IMongoProjector, MongoProjector>();
             services.AddScoped<ISyncMetadataService, SyncMetadataService>();
@@ -229,70 +186,45 @@ namespace Acczite20
 
         private void LoadSessionConfig()
         {
-            if (!System.IO.File.Exists("dbconfig.json"))
-            {
-                return;
-            }
-
             try
             {
-                var json = System.IO.File.ReadAllText("dbconfig.json");
-                var config = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(json);
-                if (config == null)
-                {
-                    return;
-                }
-
-                var session = SessionManager.Instance;
-
-                if (config.TryGetValue("DbType", out var dbType) && !string.IsNullOrWhiteSpace(dbType))
-                {
-                    session.SelectedDatabaseType = dbType;
-                }
-
-                if (config.TryGetValue("Database", out var databaseName) && !string.IsNullOrWhiteSpace(databaseName))
-                {
-                    session.DatabaseName = databaseName;
-                }
-
-                if (string.Equals(session.SelectedDatabaseType, "MongoDB", StringComparison.OrdinalIgnoreCase) &&
-                    config.TryGetValue("MongoUri", out var mongoUri) &&
-                    !string.IsNullOrWhiteSpace(mongoUri))
-                {
-                    session.ConnectionString = mongoUri;
-                    var mongoUrl = MongoUrl.Create(mongoUri);
-                    session.DatabaseName ??= string.IsNullOrWhiteSpace(mongoUrl.DatabaseName)
-                        ? "acczite_master"
-                        : mongoUrl.DatabaseName;
-                    return;
-                }
-
-                if (string.Equals(session.SelectedDatabaseType, "SQL Server", StringComparison.OrdinalIgnoreCase) &&
-                    config.TryGetValue("Server", out var sqlServer) &&
-                    config.TryGetValue("Database", out var sqlDatabase) &&
-                    config.TryGetValue("Username", out var sqlUsername) &&
-                    config.TryGetValue("Password", out var sqlPassword))
-                {
-                    session.ConnectionString = $"Server={sqlServer};Database={sqlDatabase};User Id={sqlUsername};Password={sqlPassword};TrustServerCertificate=True;";
-                    return;
-                }
-
-                if (string.Equals(session.SelectedDatabaseType, "MySQL", StringComparison.OrdinalIgnoreCase) &&
-                    config.TryGetValue("Server", out var mySqlServer) &&
-                    config.TryGetValue("Database", out var mySqlDatabase) &&
-                    config.TryGetValue("Username", out var mySqlUsername) &&
-                    config.TryGetValue("Password", out var mySqlPassword))
-                {
-                    var port = config.TryGetValue("Port", out var configuredPort) && !string.IsNullOrWhiteSpace(configuredPort)
-                        ? configuredPort
-                        : "3306";
-                    session.ConnectionString = $"Server={mySqlServer};Port={port};Database={mySqlDatabase};Uid={mySqlUsername};Pwd={mySqlPassword};";
-                }
+                // Only the connection the user saved on the Database Configuration page.
+                DatabaseSettingsStore.ApplySavedToSession();
+                var dbType = SessionManager.Instance.SelectedDatabaseType;
+                LogBreadcrumb(string.IsNullOrWhiteSpace(dbType)
+                    ? "No database configured yet"
+                    : $"Database configured: {dbType}");
             }
             catch (Exception ex)
             {
                 LogBreadcrumb($"LoadSessionConfig failed: {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// Makes sure the app's tables exist in the saved SQL database. Runs off the UI thread and
+        /// only logs; the Database Configuration page reports problems to the user.
+        /// </summary>
+        private void EnsureSqlSchemaInBackground()
+        {
+            var dbType = SessionManager.Instance.SelectedDatabaseType;
+            if (string.IsNullOrWhiteSpace(dbType) || string.Equals(dbType, DatabaseSettings.MongoDb, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var scope = ServiceProvider.CreateScope();
+                    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var result = await DatabaseSchemaService.EnsureSchemaAsync(db);
+                    LogBreadcrumb($"Schema check ({dbType}): {result.Message}");
+                }
+                catch (Exception ex)
+                {
+                    LogBreadcrumb($"Schema check ({dbType}) failed: {ex.Message}");
+                }
+            });
         }
 
         protected override void OnStartup(StartupEventArgs e)
@@ -333,6 +265,8 @@ namespace Acczite20
                     
                     LogBreadcrumb("Showing MainWindow");
                     mainWindow.Show();
+
+                    EnsureSqlSchemaInBackground();
 
                     // Start Background Sync
                     var syncService = ServiceProvider.GetRequiredService<TallySyncHostedService>();

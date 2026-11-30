@@ -54,14 +54,17 @@ namespace Acczite20.Services
             "admininventor"
         };
 
-        private readonly IMongoClient _client;
+        private readonly MongoClientProvider _clients;
         private readonly SessionManager _session;
 
-        public MongoService(IMongoClient client, SessionManager session)
+        public MongoService(MongoClientProvider clients, SessionManager session)
         {
-            _client = client;
+            _clients = clients;
             _session = session;
         }
+
+        /// <summary>True when the user has saved a MongoDB connection.</summary>
+        public bool IsConfigured => _clients.IsConfigured;
 
         public async Task<List<string>> ListCollectionsAsync()
         {
@@ -206,7 +209,8 @@ namespace Acczite20.Services
 
             if (filters.Count == 0)
             {
-                return builder.Empty; // Fallback to all if no org context (caution)
+                // No organisation selected: match nothing rather than every organisation's data.
+                return builder.In("_id", Array.Empty<BsonValue>());
             }
 
             return filters.Count == 1 ? filters[0] : builder.Or(filters);
@@ -220,9 +224,14 @@ namespace Acczite20.Services
             var idValue = document.GetValue(filterField, null);
             if (idValue == null || idValue.IsBsonNull) return false;
 
-            var filter = Builders<BsonDocument>.Filter.Eq(filterField, idValue);
-            
-            document["organizationId"] = GetOrganizationIdValue();
+            var orgIdValue = RequireOrganizationIdValue();
+            // Tally ids (MASTERID) restart at 1 in every company, so the match must include the
+            // organisation, or one organisation's sync would overwrite another's documents.
+            var filter = Builders<BsonDocument>.Filter.And(
+                Builders<BsonDocument>.Filter.Eq(filterField, idValue),
+                Builders<BsonDocument>.Filter.Eq("organizationId", orgIdValue));
+
+            document["organizationId"] = orgIdValue;
             document["lastModified"] = DateTimeOffset.UtcNow.ToString("O");
 
             await collection.ReplaceOneAsync(filter, document, new ReplaceOptions { IsUpsert = true });
@@ -235,7 +244,7 @@ namespace Acczite20.Services
             if (collection == null) return 0;
 
             var models = new List<WriteModel<BsonDocument>>();
-            var orgIdValue = GetOrganizationIdValue();
+            var orgIdValue = RequireOrganizationIdValue();
             var now = DateTimeOffset.UtcNow.ToString("O");
 
             foreach (var doc in documents)
@@ -246,7 +255,9 @@ namespace Acczite20.Services
                 doc["organizationId"] = orgIdValue;
                 doc["lastModified"] = now;
 
-                var filter = Builders<BsonDocument>.Filter.Eq(filterField, idValue);
+                var filter = Builders<BsonDocument>.Filter.And(
+                    Builders<BsonDocument>.Filter.Eq(filterField, idValue),
+                    Builders<BsonDocument>.Filter.Eq("organizationId", orgIdValue));
                 models.Add(new ReplaceOneModel<BsonDocument>(filter, doc) { IsUpsert = true });
             }
 
@@ -261,7 +272,10 @@ namespace Acczite20.Services
             var collection = await GetCollectionAsync(collectionName);
             if (collection == null || ids == null || !ids.Any()) return 0;
             
-            var filter = Builders<BsonDocument>.Filter.In(filterField, ids);
+            var builder = Builders<BsonDocument>.Filter;
+            var filter = builder.And(
+                builder.In(filterField, ids),
+                builder.Eq("organizationId", RequireOrganizationIdValue()));
             var result = await collection.DeleteManyAsync(filter);
             return (int)result.DeletedCount;
         }
@@ -270,39 +284,29 @@ namespace Acczite20.Services
         {
             if (!string.IsNullOrEmpty(_session.OrganizationObjectId) && ObjectId.TryParse(_session.OrganizationObjectId, out var orgObjectId))
                 return orgObjectId;
-            
+
             return _session.OrganizationId != Guid.Empty ? _session.OrganizationId.ToString() : BsonNull.Value;
         }
 
+        private BsonValue RequireOrganizationIdValue()
+        {
+            var value = GetOrganizationIdValue();
+            if (value.IsBsonNull)
+                throw new MongoNotReadyException("No organisation is selected, so nothing was written to MongoDB. Log in again and retry.");
+            return value;
+        }
+
+        /// <summary>
+        /// The database the user saved: the one named in the MongoDB URI, or acczite_master.
+        /// Throws <see cref="MongoNotReadyException"/> when no MongoDB connection is saved.
+        /// </summary>
         public IMongoDatabase GetDatabase()
         {
-            if (!string.IsNullOrEmpty(_session.DatabaseName))
-                return _client.GetDatabase(_session.DatabaseName);
-
-            if (!string.IsNullOrEmpty(_session.ConnectionString))
-            {
-                var url = new MongoUrl(_session.ConnectionString);
-                if (!string.IsNullOrEmpty(url.DatabaseName))
-                    return _client.GetDatabase(url.DatabaseName);
-            }
-
-            try
-            {
-                if (System.IO.File.Exists("dbconfig.json"))
-                {
-                    var json = System.IO.File.ReadAllText("dbconfig.json");
-                    var doc = System.Text.Json.JsonDocument.Parse(json);
-                    if (doc.RootElement.TryGetProperty("MongoUri", out var uriProp))
-                    {
-                        var connUrl = new MongoUrl(uriProp.GetString());
-                        if (!string.IsNullOrEmpty(connUrl.DatabaseName))
-                            return _client.GetDatabase(connUrl.DatabaseName);
-                    }
-                }
-            }
-            catch { }
-
-            return _client.GetDatabase("acczite_master");
+            var client = _clients.GetClient();
+            var name = string.IsNullOrWhiteSpace(_session.DatabaseName)
+                ? DatabaseSettings.DefaultMongoDatabase
+                : _session.DatabaseName;
+            return client.GetDatabase(name);
         }
     }
 }

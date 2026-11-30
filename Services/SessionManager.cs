@@ -31,6 +31,9 @@ namespace Acczite20.Services
         public string? Username { get; set; }
 
         // ── Tally Context ──
+        // Host where Tally's XML/ODBC listener runs. Loopback by default; set to a remote
+        // address when Tally is hosted elsewhere (cloud VM, port-forwarded session).
+        public string TallyHost { get; set; } = "127.0.0.1";
         public int TallyXmlPort { get; set; } = 9000;
         public int TallyOdbcPort { get; set; } = 9000;
         public bool IsTallyConnected { get; set; }

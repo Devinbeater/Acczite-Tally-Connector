@@ -32,7 +32,6 @@
                 <TextBlock Text="Database Type" Margin="0,0,0,5" Foreground="{StaticResource CharcoalText}" FontWeight="SemiBold"/>
                 <ComboBox x:Name="DbTypeComboBox" Width="230" HorizontalAlignment="Left" SelectedIndex="0" Margin="0,0,0,20" SelectionChanged="DbTypeComboBox_SelectionChanged">
                     <ComboBoxItem Content="MySQL"/>
-                    <ComboBoxItem Content="PostgreSQL"/>
                     <ComboBoxItem Content="SQL Server"/>
                     <ComboBoxItem Content="MongoDB"/>
                 </ComboBox>
@@ -53,10 +52,12 @@
                     </StackPanel>
 
                     <StackPanel Grid.Column="2">
-                        <TextBlock Text="Port Number" Margin="0,0,0,5" Foreground="{StaticResource CharcoalText}" FontWeight="SemiBold"/>
-                        <TextBox x:Name="PortBox" Width="230" HorizontalAlignment="Left" Margin="0,0,0,15"/>
+                        <TextBlock Text="Port Number (optional)" Margin="0,0,0,5" Foreground="{StaticResource CharcoalText}" FontWeight="SemiBold"/>
+                        <TextBox x:Name="PortBox" Width="230" HorizontalAlignment="Left" Margin="0,0,0,15"
+                                 ToolTip="MySQL uses 3306 if left empty. SQL Server uses its default port or instance."/>
 
-                        <TextBlock Text="Username" Margin="0,0,0,5" Foreground="{StaticResource CharcoalText}" FontWeight="SemiBold"/>
+                        <TextBlock Text="Username" Margin="0,0,0,5" Foreground="{StaticResource CharcoalText}" FontWeight="SemiBold"
+                                   ToolTip="SQL Server: leave empty to sign in with your Windows account."/>
                         <TextBox x:Name="UsernameBox" Width="230" HorizontalAlignment="Left" Margin="0,0,0,15"/>
 
                         <TextBlock Text="Password" Margin="0,0,0,5" Foreground="{StaticResource CharcoalText}" FontWeight="SemiBold"/>
@@ -67,7 +68,7 @@
                 <StackPanel x:Name="MongoPanel" Visibility="Collapsed" Margin="0,0,0,20">
                     <TextBlock Text="Connection URI" Margin="0,0,0,5" Foreground="{StaticResource CharcoalText}" FontWeight="SemiBold"/>
                     <TextBox x:Name="MongoUriBox" Width="480" HorizontalAlignment="Left" Margin="0,0,0,5" />
-                    <TextBlock Text="e.g. mongodb://user:pass@localhost:27017/acczite" FontSize="11" Foreground="Gray" Margin="0,0,0,5"/>
+                    <TextBlock Text="e.g. mongodb://user:pass@localhost:27017/acczite — the name after the last / is the database (acczite_master if left out)." FontSize="11" Foreground="Gray" TextWrapping="Wrap" Width="480" HorizontalAlignment="Left" Margin="0,0,0,5"/>
                 </StackPanel>
 
                 <!-- Dynamic Data List (Collections/Tables) -->
@@ -83,14 +84,16 @@
                 <Separator Margin="0,10,0,20" Background="#E5E7EB"/>
                 
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                    <Button Content="Test Connection" 
-                            Click="TestConnection_Click" 
+                    <Button x:Name="TestButton"
+                            Content="Test Connection"
+                            Click="TestConnection_Click"
                             Style="{StaticResource SidebarButtonStyle}" 
                             Foreground="{StaticResource PrimaryTeal}" 
                             Margin="0,0,15,0"/>
                             
-                    <Button Content="Save &amp; Continue" 
-                            Click="Next_Click" 
+                    <Button x:Name="SaveButton"
+                            Content="Save &amp; Continue"
+                            Click="Next_Click"
                             Style="{StaticResource PrimaryButtonStyle}" 
                             Width="160"/>
                 </StackPanel>

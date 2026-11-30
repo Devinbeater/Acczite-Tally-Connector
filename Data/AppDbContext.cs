@@ -108,11 +108,15 @@ namespace Acczite20.Data
                 .IsUnique()
                 .HasFilter("[TallyMasterId] IS NOT NULL");
 
-            // UNIQUE BUSINESS KEY (Enterprise Integrity)
+            // Lookup index only: Tally numbers each voucher type separately, so "Sales 1" and
+            // "Receipt 1" on the same day are both valid. Identity is (CompanyId, TallyMasterId).
             modelBuilder.Entity<Voucher>()
-                .HasIndex(v => new { v.OrganizationId, v.VoucherNumber, v.VoucherDate })
-                .IsUnique()
-                .HasFilter("[VoucherNumber] IS NOT NULL");
+                .HasIndex(v => new { v.OrganizationId, v.VoucherNumber, v.VoucherDate });
+
+            // Filled from the ledger's group when known; older or orphan rows may have none.
+            modelBuilder.Entity<LedgerEntry>()
+                .Property(e => e.LedgerGroup)
+                .IsRequired(false);
 
             // SEARCH INDEXES (Performance)
             modelBuilder.Entity<Ledger>()
@@ -230,11 +234,10 @@ namespace Acczite20.Data
                 .HasForeignKey(p => p.PayrollId)
                 .OnDelete(DeleteBehavior.Restrict);
 
+            // Sync bookkeeping is stored per organisation (CompanyId = empty) as well as per
+            // company, so it must not require a Company row.
             modelBuilder.Entity<SyncMetadata>()
-                .HasOne(s => s.Company)
-                .WithMany()
-                .HasForeignKey(s => s.CompanyId)
-                .OnDelete(DeleteBehavior.Cascade);
+                .Ignore(s => s.Company);
 
             // Timeline Indexes
             modelBuilder.Entity<Acczite20.Models.History.UnifiedActivityLog>()

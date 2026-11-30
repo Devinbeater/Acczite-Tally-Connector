@@ -40,6 +40,9 @@ namespace Acczite20.Services.Sync
 
         public void Project(string collection, BsonDocument document)
         {
+            // Copies go to MongoDB only when the user saved a MongoDB connection.
+            if (!_mongoService.IsConfigured) return;
+
             if (!_channel.Writer.TryWrite((collection, document)))
             {
                 // Channel full (5000 items in memory). Spill to durable SQL storage.
@@ -79,9 +82,16 @@ namespace Acczite20.Services.Sync
             {
                 try
                 {
+                    if (!_mongoService.IsConfigured || !Acczite20.Services.SessionManager.Instance.IsConnected)
+                    {
+                        // Nowhere to send them yet: leave queued items where they are.
+                        await Task.Delay(30000, ct);
+                        continue;
+                    }
+
                     using var scope = _scopeFactory.CreateScope();
                     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-                    
+
                     var pending = await db.MongoProjectionQueue
                         .OrderBy(x => x.CreatedAt)
                         .Take(100)
@@ -139,6 +149,13 @@ namespace Acczite20.Services.Sync
                         
                         _syncMonitor.LastMongoProjectedAt = DateTime.Now;
                         _syncMonitor.MongoProjectionLagMs = stopwatch.ElapsedMilliseconds;
+                    }
+                    catch (MongoNotReadyException ex)
+                    {
+                        // Not a transient error: MongoDB was switched off or no organisation is
+                        // selected. Retrying would block every document behind this one.
+                        _log.LogWarning("Skipped Mongo copy for {Collection}: {Msg}", collection, ex.Message);
+                        success = true;
                     }
                     catch (Exception ex)
                     {
