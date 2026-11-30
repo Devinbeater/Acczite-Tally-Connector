@@ -57,9 +57,9 @@ public static class LicenceDecider
             return Allowed(d, i, grace: i.Statement!.ExpiresAt);
 
         string why = clockSetBack
-            ? "This computer's clock is behind the last time Acczite saw. Correct the date and time, then check again."
+            ? "This computer's clock is behind the last time Acczite saw, so the saved licence cannot be trusted."
             : i.Statement is not null && IsForThisInstallation(i.Statement, i) && i.Now >= i.Statement.ExpiresAt
-                ? "The offline period has ended. Connect to the internet so the licence can be checked."
+                ? "The offline period has ended and the licence has not been checked since."
                 : "The licence could not be checked with the Acczite server.";
         return Unverified(d, i, why, grace: null);
     }
@@ -95,11 +95,12 @@ public static class LicenceDecider
         d.Status = LicenceStatus.Unverified;
         d.SyncAllowed = true;
         d.GraceEndsAt = grace;
-        d.Reason = "Working offline: the licence was verified earlier and stays valid until the time shown.";
+        d.Reason = "Working offline with the licence verified earlier.";
         Finish(d, i);
         return d;
     }
 
+    // Each "why" is one sentence with no instruction: the UI adds its own follow-on sentence.
     private static LicenceDecision Unverified(LicenceDecision d, LicenceInputs i, string why, DateTimeOffset? grace)
     {
         d.Status = LicenceStatus.Unverified;
