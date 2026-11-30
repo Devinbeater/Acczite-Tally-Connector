@@ -1,3 +1,4 @@
+using Acczite.Engine.Licensing;
 using Acczite20.Services;
 using Acczite20.Services.Sync;
 
@@ -13,17 +14,11 @@ public sealed class SyncEndpoints : IEndpointModule
 
         app.MapGet("/sync/logs", (SyncStateMonitor monitor) => monitor.SnapshotLogs().Select(MonitorBridge.LogDto));
 
-        app.MapPost("/sync/start", (SyncStartRequest body, SyncRunner runner) =>
+        app.MapPost("/sync/start", async (SyncStartRequest body, SyncRunner runner, LicenceService licence, CancellationToken ct) =>
         {
-            // An expired licence keeps the data readable but stops new syncs.
-            if (SessionManager.Instance.IsTrialExpired)
-                return Results.Json(new { error = "Your licence has expired. Renew it on the Subscription screen to sync again.", licenceExpired = true },
-                    EngineJson.Options, statusCode: 402);
-
-            var (started, runId, reason) = runner.Start(body);
-            return started
-                ? Results.Json(new { runId }, EngineJson.Options, statusCode: 202)
-                : Results.Json(new { error = reason }, EngineJson.Options, statusCode: 409);
+            // A licence that does not allow syncing keeps the data readable but stops new syncs.
+            await licence.EnsureFreshAsync(LicenceService.ManualStartMaxAge, ct);
+            return ToResult(runner.Start(body));
         });
 
         app.MapPost("/sync/cancel", (SyncRunner runner) =>
@@ -48,14 +43,19 @@ public sealed class SyncEndpoints : IEndpointModule
             return new { ok = true };
         });
 
-        app.MapPut("/sync/continuous", (ContinuousRequest body, ISyncControlService control, SyncStateMonitor monitor, MonitorBridge bridge) =>
+        app.MapPut("/sync/continuous", async (ContinuousRequest body, ISyncControlService control, SyncStateMonitor monitor, MonitorBridge bridge, LicenceService licence, CancellationToken ct) =>
         {
             var orgId = SessionManager.Instance.OrganizationId;
             if (orgId == Guid.Empty)
                 return Results.Json(new { error = "No organization selected." }, EngineJson.Options, statusCode: 400);
 
-            if (body.Enabled && SessionManager.Instance.IsTrialExpired)
-                return Results.Json(new { error = SyncRunner.LicenceExpiredMessage, licenceExpired = true }, EngineJson.Options, statusCode: 402);
+            if (body.Enabled)
+            {
+                await licence.EnsureFreshAsync(LicenceService.ManualStartMaxAge, ct);
+                var decision = licence.Current;
+                if (!decision.SyncAllowed)
+                    return LicenceRefusal(decision.BlockMessage, decision.Status);
+            }
 
             control.GetState(orgId).IsContinuous = body.Enabled;
             monitor.AddLog($"Continuous Sync switched to {(body.Enabled ? "ENABLED" : "DISABLED")}", "INFO", "CONFIG");
@@ -91,4 +91,15 @@ public sealed class SyncEndpoints : IEndpointModule
         await ctx.Response.WriteAsync($"event: {ev.Type}\ndata: {json}\n\n", ctx.RequestAborted);
         await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
     }
+
+    /// <summary>202 when started; 402 when the licence refused it; 409 for any other refusal.</summary>
+    public static IResult ToResult(SyncStartResult result) =>
+        result.Started ? Results.Json(new { runId = result.RunId }, EngineJson.Options, statusCode: 202)
+        : result.LicenceBlocked ? LicenceRefusal(result.Reason, result.LicenceStatus)
+        : Results.Json(new { error = result.Reason }, EngineJson.Options, statusCode: 409);
+
+    /// <summary>"licenceExpired" means "blocked by the licence" for every status; licenceStatus says which.</summary>
+    public static IResult LicenceRefusal(string? message, string? status) =>
+        Results.Json(new { error = message, licenceExpired = true, licenceStatus = status }, EngineJson.Options, statusCode: 402);
+
 }

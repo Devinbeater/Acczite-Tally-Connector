@@ -12,10 +12,21 @@
     <RootNamespace>Acczite.Engine</RootNamespace>
     <AssemblyName>Acczite.Engine</AssemblyName>
     <DefineConstants>$(DefineConstants);HEADLESS</DefineConstants>
+    <!-- Licence enforcement is fixed at build time: dotnet publish -p:LicenseEnforcementEnabled=true.
+         Off during the rollout; see docs/LICENSING-CONTRACT.md. It cannot be changed on a customer's computer. -->
+    <DefineConstants Condition="'$(LicenseEnforcementEnabled)' == 'true'">$(DefineConstants);LICENSE_ENFORCEMENT</DefineConstants>
     <NoWarn>$(NoWarn);CA1416</NoWarn>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The unit tests live in Tests/ with their own project. -->
+    <Compile Remove="Tests\**" />
+    <Content Remove="Tests\**" />
+    <None Remove="Tests\**" />
+    <EmbeddedResource Remove="Tests\**" />
+  </ItemGroup>
 
   <ItemGroup>
     <Compile Include="..\Core\**\*.cs" LinkBase="Shared\Core" />

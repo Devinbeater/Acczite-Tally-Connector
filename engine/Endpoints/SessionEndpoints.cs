@@ -63,6 +63,7 @@ public sealed class SessionEndpoints : IEndpointModule
 
             if (!string.IsNullOrWhiteSpace(body.Name)) session.OrganizationName = body.Name;
             await facade.PersistAsync();
+            facade.OnOrganizationChanged();
             return Results.Json(facade.Snapshot(), EngineJson.Options);
         });
     }
