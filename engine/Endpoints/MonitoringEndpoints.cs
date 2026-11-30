@@ -128,14 +128,17 @@ public sealed class MonitoringEndpoints : IEndpointModule
 
         // SyncMonitorPage.SyncNow_Click: a full sync with no date range and all collections,
         // using the mode / batch size / delay chosen on that screen.
-        app.MapPost("/monitoring/sync-start", (MonitorSettingsRequest body, SyncRunner runner, SyncStateMonitor monitor, MonitorBridge bridge) =>
+        app.MapPost("/monitoring/sync-start", async (MonitorSettingsRequest body, SyncRunner runner, SyncStateMonitor monitor, MonitorBridge bridge,
+            Acczite.Engine.Licensing.LicenceService licence, CancellationToken ct) =>
         {
             if (SessionManager.Instance.OrganizationId == Guid.Empty)
                 return Results.Json(new { error = "Please select a valid organization." }, EngineJson.Options, statusCode: 400);
 
-            // Same answer as POST /sync/start, so the screen can tell an expired licence from a failed start.
-            if (SessionManager.Instance.IsTrialExpired)
-                return Results.Json(new { error = SyncRunner.LicenceExpiredMessage, licenceExpired = true }, EngineJson.Options, statusCode: 402);
+            // Same answer as POST /sync/start, so the screen can tell a licence refusal from a failed start.
+            await licence.EnsureFreshAsync(Acczite.Engine.Licensing.LicenceService.ManualStartMaxAge, ct);
+            var decision = licence.Current;
+            if (!decision.SyncAllowed)
+                return SyncEndpoints.LicenceRefusal(decision.BlockMessage, decision.Status);
 
             if (monitor.IsSyncing)
                 return Results.Json(new { error = "A synchronization is already running for this organization." }, EngineJson.Options, statusCode: 409);
@@ -150,9 +153,10 @@ public sealed class MonitoringEndpoints : IEndpointModule
             monitor.LiveDelayMs = 0;
             monitor.LiveRetries = 0;
 
-            var (started, runId, reason) = runner.Start(new SyncStartRequest(null, null, mode, null, batchSize));
-            if (!started)
-                return Results.Json(new { error = reason }, EngineJson.Options, statusCode: 409);
+            var result = runner.Start(new SyncStartRequest(null, null, mode, null, batchSize));
+            if (!result.Started)
+                return SyncEndpoints.ToResult(result);
+            var runId = result.RunId;
 
             monitor.AddLog(
                 $"Manual sync triggered — Mode: {mode} | Batch: {batchSize} | Delay: {delayMs / 1000.0:0.#}s",

@@ -95,6 +95,7 @@ public static class EngineServices
         services.AddSingleton<BackgroundWork>();
         services.AddSingleton<SyncRunner>();
         services.AddSingleton<SessionFacade>();
+        services.AddSingleton<Licensing.LicenceService>();
         services.AddSingleton(BuildRpcRegistry());
     }
 

@@ -19,8 +19,9 @@ public sealed class SessionFacade
     private readonly IConfiguration _configuration;
 
     public SessionFacade(IAuthenticationService auth, SessionPersistenceService persistence, OrganizationContextService orgContext,
-        ConfigStore config, BackgroundWork background, IConfiguration configuration)
+        ConfigStore config, BackgroundWork background, IConfiguration configuration, Licensing.LicenceService licence)
     {
+        _licence = licence;
         _auth = auth;
         _persistence = persistence;
         _orgContext = orgContext;
@@ -115,6 +116,7 @@ public sealed class SessionFacade
 
     public object Logout()
     {
+        _licence.OnSignedOut();
         _persistence.ClearSession();
         SessionManager.Instance.ClearSession();
         // ClearSession also wipes database and Tally settings; they are machine config, not user state.
@@ -122,11 +124,17 @@ public sealed class SessionFacade
         return Snapshot();
     }
 
+    private readonly Licensing.LicenceService _licence;
+
     private void OnAuthenticated()
     {
         _config.ApplyAllToSession();
+        _licence.OnSignedIn();
         _background.EnsureStarted();
     }
+
+    /// <summary>The organisation changed: the licence belongs to the organisation, so check again.</summary>
+    public void OnOrganizationChanged() => _licence.OnSignedIn();
 
     public Task PersistAsync()
     {

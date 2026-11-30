@@ -1,3 +1,4 @@
+using Acczite.Engine.Licensing;
 using Acczite20.Services;
 using Acczite20.Services.Sync;
 
@@ -43,23 +44,27 @@ public sealed class BackgroundWork
     }
 
     /// <summary>
-    /// The background sync loop only looks at the "continuous" switch, so an expired licence
-    /// turns that switch off (and keeps it off) rather than relying on each caller to check.
+    /// The background sync loop only looks at the "continuous" switch, so when the licence does not
+    /// allow syncing this turns that switch off (and keeps it off) rather than relying on each caller.
+    /// Once the sync core's permission gate is wired in, every background cycle asks the licence
+    /// itself and this watcher becomes a second line of defence.
     /// </summary>
     private async Task StopBackgroundSyncWhenLicenceExpiresAsync(CancellationToken ct)
     {
         var control = _services.GetRequiredService<ISyncControlService>();
         var monitor = _services.GetRequiredService<SyncStateMonitor>();
+        var licence = _services.GetRequiredService<LicenceService>();
         while (!ct.IsCancellationRequested)
         {
             var session = SessionManager.Instance;
-            if (session.IsTrialExpired && session.OrganizationId != Guid.Empty)
+            if (session.OrganizationId != Guid.Empty && session.IsAuthenticated)
             {
+                var decision = licence.Current;
                 var state = control.GetState(session.OrganizationId);
-                if (state.IsContinuous)
+                if (!decision.SyncAllowed && state.IsContinuous)
                 {
                     state.IsContinuous = false;
-                    monitor.AddLog("Background sync switched off: the licence has expired.", "WARNING", "LICENCE");
+                    monitor.AddLog($"Background sync switched off: {decision.BlockMessage}", "WARNING", "LICENCE");
                     _services.GetRequiredService<MonitorBridge>().MarkDirty();
                 }
             }
@@ -75,6 +80,9 @@ public sealed class BackgroundWork
     }
 }
 
+/// <summary>Outcome of asking <see cref="SyncRunner"/> to start. LicenceBlocked separates a licence refusal (HTTP 402) from other refusals.</summary>
+public sealed record SyncStartResult(bool Started, Guid RunId, string? Reason, bool LicenceBlocked = false, string? LicenceStatus = null);
+
 public sealed record SyncStartRequest(DateTimeOffset? FromDate, DateTimeOffset? ToDate, string? Mode, List<string>? Collections, int? BatchSize = null);
 
 /// <summary>Runs a manual sync off the request thread and reports the outcome as an event.</summary>
@@ -85,12 +93,14 @@ public sealed class SyncRunner
     private readonly ISyncControlService _control;
     private readonly EventHub _hub;
     private readonly ILogger<SyncRunner> _log;
+    private readonly LicenceService _licence;
     private readonly object _gate = new();
     private CancellationTokenSource? _cts;
     private Task? _current;
 
-    public SyncRunner(IServiceScopeFactory scopes, SyncStateMonitor monitor, ISyncControlService control, EventHub hub, ILogger<SyncRunner> log)
+    public SyncRunner(IServiceScopeFactory scopes, SyncStateMonitor monitor, ISyncControlService control, EventHub hub, ILogger<SyncRunner> log, LicenceService licence)
     {
+        _licence = licence;
         _scopes = scopes;
         _monitor = monitor;
         _control = control;
@@ -98,22 +108,31 @@ public sealed class SyncRunner
         _log = log;
     }
 
-    public (bool Started, Guid RunId, string? Reason) Start(SyncStartRequest request)
+    public SyncStartResult Start(SyncStartRequest request)
     {
         var session = SessionManager.Instance;
         var orgId = session.OrganizationId;
         if (orgId == Guid.Empty && string.IsNullOrWhiteSpace(session.OrganizationObjectId))
-            return (false, Guid.Empty, "Please select a valid organization before starting a synchronization.");
+            return new(false, Guid.Empty, "Please select a valid organization before starting a synchronization.");
 
         // Every manual sync goes through here, whichever screen or endpoint asked for it,
-        // so this is where an expired licence is enforced.
-        if (session.IsTrialExpired)
-            return (false, Guid.Empty, LicenceExpiredMessage);
+        // so this is where the licence is enforced for manual starts.
+        var licence = _licence.Current;
+        if (!licence.SyncAllowed)
+            return new(false, Guid.Empty, licence.BlockMessage, LicenceBlocked: true, LicenceStatus: licence.Status);
+        if (licence.WouldBlock)
+        {
+            // The sync log is cleared when a run starts, so this also goes to the engine log.
+            // Once the sync core's permission gate is wired in, each run logs it itself.
+            const string note = "The licence could not be verified. Syncing continues because enforcement is off; it would be blocked once enforcement is on.";
+            _log.LogWarning(note);
+            _monitor.AddLog(note, "WARNING", "LICENCE");
+        }
 
         lock (_gate)
         {
             if (_monitor.IsSyncing || _current is { IsCompleted: false })
-                return (false, Guid.Empty, "A synchronization is already running.");
+                return new(false, Guid.Empty, "A synchronization is already running.");
 
             var runId = Guid.NewGuid();
             _monitor.SyncMode = request.Mode switch
@@ -129,7 +148,7 @@ public sealed class SyncRunner
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
             _current = Task.Run(() => RunAsync(orgId, runId, request, token));
-            return (true, runId, null);
+            return new(true, runId, null);
         }
     }
 
@@ -195,7 +214,6 @@ public sealed class SyncRunner
         });
     }
 
-    public const string LicenceExpiredMessage = "Your licence has expired. Renew it on the Subscription screen to sync again.";
 
     public void Cancel()
     {
